@@ -197,17 +197,23 @@ pub(super) struct PoolState<'callbacks> {
 // Donor: CalcAllocationParams, AllocateMemoryOfType and the pool's own dedicated
 // list. Fixed pools never dedicate; automatic pools keep that storage in the
 // same identity/type/accounting domain rather than escaping to a default pool.
+#[expect(
+	clippy::too_many_arguments,
+	reason = "forward the admitted storage and fixed-pool placement inputs directly"
+)]
+#[inline]
 pub(super) unsafe fn allocate(
 	allocator: &mut Allocator<'_>,
 	request: &AllocRequest,
 	storage: StorageOptions<'_>,
 	dedication: Dedication,
 	options: &AllocationCreateInfo,
+	pool_slot: usize,
 	class: ResourceClass,
 	avoided: vk::MemoryPropertyFlags,
-) -> Result<u64, AllocError> {
+) -> Result<Published, AllocError> {
 	let pool = options.pool.expect("selected custom pool");
-	let state = validate(allocator, pool)?;
+	let state = allocator.pools.get_slot(pool_slot);
 	let info = state.info;
 	let preferred_block_size = state.preferred_block_size;
 	if !request.alignment.is_power_of_two() {
@@ -221,7 +227,7 @@ pub(super) unsafe fn allocate(
 	// Never relax mandatory properties/masks or select outside this fixed type.
 	let selected_type = allocator
 		.selector
-		.find_memory_type_with_preferences(&request, avoided)?;
+		.validate_memory_type(info.memory_type_index, &request)?;
 	let blocks = BlockOptions {
 		selected_type: Some(selected_type),
 		algorithm: info.algorithm,
@@ -232,6 +238,7 @@ pub(super) unsafe fn allocate(
 		class,
 		grow: !options.never_allocate,
 		pool: Some(pool.serial),
+		pool_slot: Some(pool_slot),
 		upper_address: options.upper_address,
 		priority: info.priority,
 		within_budget: options.within_budget,
@@ -245,31 +252,28 @@ pub(super) unsafe fn allocate(
 		}
 		// SAFETY: exact pool/type, queried requirements and checked resource page separation.
 		// Pooled publication records this pool identity.
-		return unsafe { allocate_pooled(allocator, &request, avoided, blocks) };
+		return unsafe { allocate_pooled(allocator, &request, avoided, &blocks) };
 	}
 	// SAFETY: identical native obligations; every success is attached below.
-	let serial =
-		unsafe { allocate_automatic(allocator, &request, storage, dedication, avoided, blocks) }?;
-	allocator
-		.live
-		.get_mut(&serial)
-		.expect("new pool allocation")
-		.pool = Some(pool.serial);
-	Ok(serial)
+	let published =
+		unsafe { allocate_automatic(allocator, &request, storage, dedication, avoided, &blocks) }?;
+	allocator.live.get_slot_mut(published.slot).pool = Some(pool.serial);
+	Ok(published)
 }
 
 // Pinned VMA AllocateMemoryOfType and AllocatePage: dedicated preference,
 // existing blocks first, growth from 1/8 towards the preferred size and at most
 // three halving steps. Rust retries only recoverable native/storage failures;
 // device loss, missing commands and metadata failures keep their original error.
+#[inline(never)]
 pub(super) unsafe fn allocate_automatic(
 	allocator: &mut Allocator<'_>,
 	request: &AllocRequest,
 	storage: StorageOptions<'_>,
 	dedication: Dedication,
 	avoided: vk::MemoryPropertyFlags,
-	blocks: BlockOptions,
-) -> Result<u64, AllocError> {
+	blocks: &BlockOptions,
+) -> Result<Published, AllocError> {
 	if blocks.upper_address && dedication == Dedication::Required {
 		return Err(AllocError::UnsupportedCapability(
 			"upper address cannot use required dedication",
@@ -291,24 +295,18 @@ pub(super) unsafe fn allocate_automatic(
 	if prefer_dedicated {
 		// SAFETY: matching resource-specific chain and fixed compatible type.
 		match unsafe { allocate_storage(allocator, request, storage, avoided) } {
-			Ok(serial) => return Ok(serial),
+			Ok(published) => return Ok(published),
 			Err(error) if retryable(&error) => {}
 			Err(error) => return Err(error),
 		}
 	}
+	let reuse_blocks = BlockOptions {
+		grow: false,
+		..*blocks
+	};
 	// SAFETY: reuse can publish a placement but performs no native block acquisition.
-	let mut last = match unsafe {
-		allocate_pooled(
-			allocator,
-			request,
-			avoided,
-			BlockOptions {
-				grow: false,
-				..blocks
-			},
-		)
-	} {
-		Ok(serial) => return Ok(serial),
+	let mut last = match unsafe { allocate_pooled(allocator, request, avoided, &reuse_blocks) } {
+		Ok(published) => return Ok(published),
 		Err(error) if retryable(&error) => error,
 		Err(error) => return Err(error),
 	};
@@ -365,19 +363,13 @@ pub(super) unsafe fn allocate_automatic(
 		if !blocks.upper_address && size > available {
 			last = AllocError::OutOfSpace;
 		} else {
+			let grow_blocks = BlockOptions {
+				block_size: size,
+				..*blocks
+			};
 			// SAFETY: compatible fixed pool/type, checked padding and bounded native sizes.
-			match unsafe {
-				allocate_pooled(
-					allocator,
-					request,
-					avoided,
-					BlockOptions {
-						block_size: size,
-						..blocks
-					},
-				)
-			} {
-				Ok(serial) => return Ok(serial),
+			match unsafe { allocate_pooled(allocator, request, avoided, &grow_blocks) } {
+				Ok(published) => return Ok(published),
 				Err(error) if retryable(&error) => last = error,
 				Err(error) => return Err(error),
 			}
@@ -425,6 +417,7 @@ impl Allocator<'_> {
 }
 
 /// Upper-address placement needs a single-block linear pool.
+#[inline]
 pub(super) fn validate_upper_address(
 	state: &PoolState<'_>,
 	options: &AllocationCreateInfo,
@@ -439,18 +432,28 @@ pub(super) fn validate_upper_address(
 	Ok(())
 }
 
-pub(super) fn validate<'a, 'device>(
+#[inline]
+pub(super) fn validate_slot<'a, 'device>(
 	allocator: &'a Allocator<'device>,
 	pool: &Pool,
-) -> Result<&'a PoolState<'device>, AllocError> {
+) -> Result<(usize, &'a PoolState<'device>), AllocError> {
 	allocator.ensure_open()?;
 	if allocator.owner != pool.owner {
 		return Err(AllocError::WrongAllocator);
 	}
-	allocator
+	let slot = allocator
 		.pools
-		.get(&pool.serial)
-		.ok_or(AllocError::UnknownPool)
+		.find_slot(pool.serial)
+		.ok_or(AllocError::UnknownPool)?;
+	Ok((slot, allocator.pools.get_slot(slot)))
+}
+
+#[inline]
+pub(super) fn validate<'a, 'device>(
+	allocator: &'a Allocator<'device>,
+	pool: &Pool,
+) -> Result<&'a PoolState<'device>, AllocError> {
+	validate_slot(allocator, pool).map(|(_, state)| state)
 }
 
 /// Create a fixed-memory-type TLSF pool transactionally.
@@ -526,7 +529,7 @@ unsafe fn create_pool_inner(
 			"protected pool requires enabled feature metadata",
 		));
 	}
-	super::external::allocation_exports(allocator, info.memory_type_index, chain)?;
+	super::external::allocation_exports(allocator, info.memory_type_index, &chain)?;
 	// Native type/capability exclusions remain shared with all ordinary selection.
 	allocator.selector.find_memory_type(&AllocRequest {
 		size: info.block_size.max(1),
@@ -605,7 +608,7 @@ unsafe fn create_block(
 		allocator.granularity,
 		allocator.host,
 	)?;
-	let export_types = super::external::allocation_exports(allocator, memory_type_index, chain)?;
+	let export_types = super::external::allocation_exports(allocator, memory_type_index, &chain)?;
 	// SAFETY: exact pool type/size, admitted priority/address metadata and preflighted bookkeeping.
 	let handle = unsafe {
 		allocate_native(
@@ -614,31 +617,28 @@ unsafe fn create_block(
 			memory_type_index,
 			StorageOptions {
 				chain: &chain,
-				dedicated: None,
+				dedicated_resource: None,
 				device_address: allocator.buffer_device_address,
 				priority: info.priority,
 				within_budget: false,
 			},
 		)
 	}?;
-	if handle.is_null() || allocator.contains_memory(handle) {
-		return Err(
-			CallError::InvalidOutput("allocator returned a null or already-live memory handle").into(),
-		);
-	}
+	allocator.try_record_native_handle(handle)?;
 	allocator.blocks.push_reserved(Block {
 		defragmentation_hold: false,
 		automatic: info.block_size == 0,
 		export_types,
 		priority: info.priority,
 		pool: Some(serial),
+		min_block_count: info.min_block_count,
 		handle,
 		size: block_size,
 		memory_type_index,
 		metadata,
 		mapping: MappingOwner::new_with_hysteresis(allocator.mapping_hysteresis),
 	});
-	allocator.add_native(block_size, memory_type_index, handle);
+	allocator.finish_add_native(block_size, memory_type_index, handle);
 	Ok(())
 }
 
@@ -730,15 +730,24 @@ pub fn pool_statistics(allocator: &Allocator<'_>, pool: &Pool) -> Result<PoolSta
 // Pinned VMA Free: keep one empty spare unless under budget pressure. Partial
 // release can discard the vector's trailing empty spare. Canonical region
 // retirement performs one incremental free-space swap afterward. No driver query here.
+#[inline]
 pub(super) fn release_block(allocator: &mut Allocator<'_>, index: usize) {
 	let selected = &allocator.blocks[index];
 	if selected.defragmentation_hold {
 		return;
 	}
+	if allocator.blocks.len() == 1 && (selected.min_block_count >= 1 || !selected.metadata.is_empty())
+	{
+		return;
+	}
+	release_block_slow(allocator, index);
+}
+
+#[inline(never)]
+fn release_block_slow(allocator: &mut Allocator<'_>, index: usize) {
+	let selected = &allocator.blocks[index];
 	let domain = BlockDomain::new_from_block(selected);
-	let min = domain
-		.pool
-		.map_or(0, |serial| allocator.pools[&serial].info.min_block_count);
+	let min = selected.min_block_count;
 	let same_domain = |block: &Block| domain.contains(block);
 	let count = allocator
 		.blocks
@@ -808,7 +817,7 @@ pub(super) fn trim_blocks(
 		{
 			continue;
 		}
-		let min = serial.map_or(0, |serial| allocator.pools[&serial].info.min_block_count);
+		let min = block.min_block_count;
 		if allocator
 			.blocks
 			.iter()
@@ -854,7 +863,7 @@ pub(super) fn finish_defragmentation_blocks(allocator: &mut Allocator<'_>) -> Tr
 			continue;
 		}
 		let pool = block.pool;
-		let minimum = pool.map_or(0, |serial| allocator.pools[&serial].info.min_block_count);
+		let minimum = block.min_block_count;
 		if pool.is_some()
 			&& allocator
 				.blocks
@@ -888,6 +897,7 @@ fn preferred_block_size(allocator: &Allocator<'_>, index: u32) -> Result<u64, Al
 		.ok_or(AllocError::InvalidProperties("zero automatic block size"))
 }
 
+#[inline(never)]
 pub(super) unsafe fn allocate_default(
 	allocator: &mut Allocator<'_>,
 	request: &AllocRequest,
@@ -896,7 +906,7 @@ pub(super) unsafe fn allocate_default(
 	options: &AllocationCreateInfo,
 	class: ResourceClass,
 	avoided: vk::MemoryPropertyFlags,
-) -> Result<u64, AllocError> {
+) -> Result<Published, AllocError> {
 	let mut bits = request.memory_type_bits;
 	let mut last = None;
 	loop {
@@ -926,14 +936,16 @@ pub(super) unsafe fn allocate_default(
 			class,
 			grow: !options.never_allocate,
 			pool: None,
+			pool_slot: None,
 			upper_address: false,
 			priority: options.priority,
 			within_budget: options.within_budget,
 			prefer_mapped: super::super::policy::prefers_mapped(options),
 		};
 		// SAFETY: one compatible type at a time; reuse/growth/fallback have the same native requirements.
-		match unsafe { allocate_automatic(allocator, &request, storage, dedication, avoided, blocks) } {
-			Ok(serial) => return Ok(serial),
+		match unsafe { allocate_automatic(allocator, &request, storage, dedication, avoided, &blocks) }
+		{
+			Ok(published) => return Ok(published),
 			Err(error) if retryable(&error) => last = Some(error),
 			Err(error) => return Err(error),
 		}

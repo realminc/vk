@@ -35,11 +35,11 @@ The default `loader` feature loads the system Vulkan library at runtime.
 
 ## Library and Vulkan versions
 
-The package version is **`0.13.3+1.4.365`**:
+The package version is **`0.13.6+1.4.365`**:
 
 | Version | Meaning |
 | --- | --- |
-| `0.13.3` | This Rust library's API release; Git tag `v0.13.3` |
+| `0.13.6` | This Rust library's API release; Git tag `v0.13.6` |
 | `+1.4.365` | Generated from Vulkan 1.4 headers, revision 365 |
 | `ApplicationInfo::api_version` | The Vulkan API version your application requests at runtime |
 
@@ -455,36 +455,36 @@ for loader paths, portability setup and cross-build limits.
 
 ## Performance
 
-Selected host-latency results on Intel Iris Xe (Surface Laptop 5, November 26,
-2026), with 20 fresh-process samples per backend/workload. **Below 1 favors
-vk.** Allocation rows combine allocation/free and native create/bind/destroy
-work; 128 live allocations unless noted. Intervals crossing 1 do not establish
-a lead. 23 of 44 measured workloads complete below 1.0× VMA, including every
-virtual-placement row and pooled-buffer reverse/FIFO; 23 of the 30
-native-resource rows improved since November 22, separate-buffer churn moved
-from 1.100× to 1.033×, and the worst measured gap is pooled-buffer linear
-shuffle at 1.091×.
+On the November 30, 2026 `v0.13.6` matrix, **44 of 44 combined workloads ran
+below 1.0× VMA**, up from 23 on November 26 (`v0.13.5`). **41 of 44** had their
+entire 95% interval below parity, and **29 of 44** landed below 0.90× (including
+all 14 virtual-placement workloads and all 14 non-mapping pooled-buffer
+workloads). The full-matrix geometric-mean vk/VMA ratio moved from 0.937× to
+**0.823×** (virtual: **0.794×**; native resources: **0.837×**; standard pooled
+buffers: **0.702×**; pooled images: **0.972×**).
 
-| Workload | vk / VMA time (95% confidence interval) |
-| --- | ---: |
-| Virtual TLSF, minimum-offset churn | **0.624×** (0.619–0.630) |
-| Virtual linear, LIFO | **0.697×** (0.607–0.711) |
-| Virtual linear, churn | **0.760×** (0.739–0.806) |
-| Pooled buffers, TLSF, reverse, single live | **0.911×** (0.902–0.928) |
-| Pooled buffers, TLSF, LIFO | **0.924×** (0.903–0.936) |
-| Pooled buffers, linear, churn | **0.950×** (0.930–0.964) |
-| Separate buffers, LIFO | **0.966×** (0.948–1.026) |
-| Pooled buffers, TLSF, churn | 1.024× (1.002–1.046) |
-| Separate buffers, churn | 1.033× (1.018–1.064) |
-| Separate images, LIFO | 1.037× (1.018–1.060) |
-| Pooled images, TLSF, LIFO | 1.045× (1.018–1.058) |
-| Pooled buffer map + 8-byte write + unmap | 1.011× (1.002–1.036) |
+The benchmark used Intel Iris Xe on a Surface Laptop 5 with 20 interleaved
+fresh-process pairs per workload. Allocation rows combine allocation and free
+time, including native create, bind and destroy where applicable. Bold ratios
+favor vk.
 
-These exploratory runs used unlocked clocks and shared workstation load.
-Native VMA uses its default internal locks; ordinary vk uses exclusive access.
-The [full benchmark report](https://github.com/realminc/vk/blob/main/docs/external/benchmarks/surface-laptop-5-2026-11-26.md)
-includes all 44 allocator configurations, the November 22 comparison,
-rejected experiments, methodology and retained evidence.
+| Selected workload | vk / VMA | 95% interval |
+| --- | ---: | ---: |
+| Virtual TLSF, minimum-offset churn | **0.609** | 0.599–0.620 |
+| Pooled buffers, TLSF, LIFO | **0.661** | 0.649–0.678 |
+| Pooled buffers, TLSF, churn | **0.752** | 0.733–0.762 |
+| Virtual TLSF, churn | **0.812** | 0.789–0.862 |
+| Virtual TLSF, minimum-memory churn | **0.817** | 0.774–0.835 |
+| Separate buffers, churn | **0.932** | 0.905–0.939 |
+| Separate images, LIFO | **0.961** | 0.956–0.977 |
+| Pooled images, TLSF, LIFO | **0.975** | 0.961–0.992 |
+| Pooled buffer map, 8-byte write and unmap, linear churn | 1.003 | 0.995–1.019 |
+
+These runs used unlocked clocks under shared workstation load. Native VMA uses
+its default internal locks, and ordinary vk uses exclusive access. The
+[full benchmark report](https://github.com/realminc/vk/blob/main/docs/external/benchmarks/surface-laptop-5-2026-11-30.md)
+includes all 44 workloads, the November 26 comparison, and direct reruns of
+selected workloads against the retained November 26 `v0.13.5` vk binary.
 
 ## Development
 
@@ -501,8 +501,8 @@ disable incremental compilation and debug information.
 The optional [SDK](https://github.com/realminc/vk/tree/main/sdk) isolates Ash/Vulkano and
 C++ VMA comparison dependencies from the library. It prepares explicit hardware
 profiles, fresh-process benchmarks and an offscreen Vulkan 1.3 triangle using
-the same `new().set_*()` records and allocator methods. The current
-[Surface Laptop 5 baseline](https://github.com/realminc/vk/blob/main/docs/external/benchmarks/surface-laptop-5-2026-11-13.md)
+the same `new().set_*()` records and allocator methods. The
+[November 13 Surface Laptop 5 baseline](https://github.com/realminc/vk/blob/main/docs/external/benchmarks/surface-laptop-5-2026-11-13.md)
 records 32-profile core/synchronization validation, the graphics oracle and
 paired [Ash and VMA confirmation](https://github.com/realminc/vk/blob/main/docs/external/benchmarks/surface-laptop-5-2026-11-13.md#ash-and-vma-confirmation)
 host-latency ratios on Intel Iris Xe. Broader qualification remains open.

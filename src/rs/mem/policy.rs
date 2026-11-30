@@ -26,11 +26,49 @@ pub enum HostAccess {
 
 // Donor: CalcAllocationParams grants mapping intent to non-auto usage.
 // This is a block-search preference, not permission or proof of visibility.
+#[inline]
 pub(super) fn prefers_mapped(info: &AllocationCreateInfo) -> bool {
 	info.usage == MemoryUsage::Explicit || info.host_access != HostAccess::None || info.persistent_map
 }
 
+#[inline]
 pub(super) fn preferences(
+	info: &AllocationCreateInfo,
+	device_access: bool,
+	integrated: Option<bool>,
+) -> Result<
+	(
+		vk::MemoryPropertyFlags,
+		vk::MemoryPropertyFlags,
+		vk::MemoryPropertyFlags,
+	),
+	AllocError,
+> {
+	use vk::MemoryPropertyFlagBits as Flag;
+	if info.usage == MemoryUsage::Explicit
+		&& info.host_access == HostAccess::None
+		&& !info.allow_transfer_instead
+	{
+		let mut required = info.required_flags;
+		let preferred = info.preferred_flags;
+		let mut avoided = info.avoided_flags;
+		if (required | preferred).as_raw()
+			& (Flag::DEVICE_COHERENT_BIT_AMD | Flag::DEVICE_UNCACHED_BIT_AMD).as_raw()
+			== 0
+		{
+			avoided = avoided | Flag::DEVICE_UNCACHED_BIT_AMD;
+		}
+		if info.persistent_map {
+			required = required | Flag::HOST_VISIBLE_BIT;
+		}
+		return Ok((required, preferred, avoided));
+	}
+	automatic_preferences(info, device_access, integrated)
+}
+
+#[cold]
+#[inline(never)]
+fn automatic_preferences(
 	info: &AllocationCreateInfo,
 	device_access: bool,
 	integrated: Option<bool>,

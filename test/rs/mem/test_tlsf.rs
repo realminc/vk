@@ -5,11 +5,11 @@ use std::collections::BTreeSet;
 fn validate(t: &Tlsf) {
 	let mut physical = BTreeSet::new();
 	let mut free = BTreeSet::new();
-	let (mut index, mut previous, mut offset, mut taken, mut bytes) = (t.head, NONE, 0, 0, 0);
+	let (mut index, mut previous, mut offset, mut taken, mut bytes) = (t.head, NONE, 0_u64, 0, 0);
 	let mut expected_free = Vec::new();
 	loop {
 		assert!(physical.insert(index));
-		let node = &t.nodes[index];
+		let node = &t.nodes[index as usize];
 		assert!(node.state != State::Unused);
 		assert_eq!(node.previous, previous);
 		assert_eq!(node.offset, offset);
@@ -22,7 +22,7 @@ fn validate(t: &Tlsf) {
 			bytes += node.size;
 		} else if index != t.tail {
 			assert!(node.size != 0);
-			assert!(t.nodes[node.next].state != State::Free);
+			assert!(t.nodes[node.next as usize].state != State::Free);
 			free.insert(index);
 		}
 		if index == t.tail {
@@ -43,13 +43,14 @@ fn validate(t: &Tlsf) {
 		let (mut index, mut previous) = (*head, NONE);
 		while index != NONE {
 			assert!(listed.insert(index));
-			assert_eq!(list(t.nodes[index].size), bucket);
-			assert_eq!(t.nodes[index].previous_free(), previous);
-			assert!(t.nodes[index].state == State::Free);
+			let node = &t.nodes[index as usize];
+			assert_eq!(list(node.size), bucket);
+			assert_eq!(node.previous_free(), previous);
+			assert!(node.state == State::Free);
 			first |= 1 << (bucket / 32);
 			second[bucket / 32] |= 1 << (bucket % 32);
 			previous = index;
-			index = t.nodes[index].next_free();
+			index = node.next_free();
 		}
 	}
 	assert_eq!(free, listed);
@@ -58,7 +59,7 @@ fn validate(t: &Tlsf) {
 	assert_eq!(t.free_count, free.len());
 	assert_eq!(
 		t.free_bytes,
-		free.iter().map(|&i| t.nodes[i].size).sum::<u64>()
+		free.iter().map(|&i| t.nodes[i as usize].size).sum::<u64>()
 	);
 	let stats = t.statistics();
 	assert_eq!(stats.allocated_bytes, bytes);
@@ -74,8 +75,9 @@ fn validate(t: &Tlsf) {
 	let mut index = t.recycled;
 	while index != NONE {
 		assert!(recycled.insert(index));
-		assert!(t.nodes[index].state == State::Unused);
-		index = t.nodes[index].next_free();
+		let node = &t.nodes[index as usize];
+		assert!(node.state == State::Unused);
+		index = node.next_free();
 	}
 	assert_eq!(recycled.len(), t.recycled_count);
 	assert_eq!(physical.len() + recycled.len(), t.nodes.len());
@@ -86,7 +88,7 @@ fn free_link_storage_never_exposes_user_data_or_revalidates_a_retired_generation
 	#[cfg(target_pointer_width = "64")]
 	assert_eq!(
 		std::mem::size_of::<Node>(),
-		56,
+		48,
 		"compact native metadata budget"
 	);
 	let mut metadata = Tlsf::new(128).unwrap();

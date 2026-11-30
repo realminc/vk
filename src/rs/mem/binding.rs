@@ -10,6 +10,7 @@ struct Requirements {
 	dedicated_supported: bool,
 }
 
+#[inline]
 unsafe fn query_requirements(
 	device: &vk::Device,
 	route: RequirementsRoute,
@@ -21,10 +22,7 @@ unsafe fn query_requirements(
 			"disjoint planes require memory requirements2",
 		));
 	}
-	let plane_info = vk::ImagePlaneMemoryRequirementsInfo {
-		plane_aspect: plane.unwrap_or_default(),
-		..Default::default()
-	};
+	let mut plane_info = std::mem::MaybeUninit::<vk::ImagePlaneMemoryRequirementsInfo>::uninit();
 	let mut dedication = vk::MemoryDedicatedRequirements::new();
 	let mut output = vk::MemoryRequirements2 {
 		p_next: std::ptr::from_mut(&mut dedication).cast(),
@@ -50,12 +48,17 @@ unsafe fn query_requirements(
 				}
 			}
 			Resource::Image(image) => {
+				let p_next = if let Some(aspect) = plane {
+					plane_info.write(vk::ImagePlaneMemoryRequirementsInfo {
+						plane_aspect: aspect,
+						..Default::default()
+					});
+					plane_info.as_ptr().cast()
+				} else {
+					std::ptr::null()
+				};
 				let query = vk::ImageMemoryRequirementsInfo2 {
-					p_next: if plane.is_some() {
-						std::ptr::from_ref(&plane_info).cast()
-					} else {
-						std::ptr::null()
-					},
+					p_next,
 					image,
 					..Default::default()
 				};
@@ -103,62 +106,85 @@ pub(in crate::mem) fn plane_slot(plane: Option<vk::ImageAspectFlagBits>) -> usiz
 /// resources here; a partitioned child indexes only its own pending bindings
 /// because the shared owner registry already covers bound resources.
 pub(super) struct Associations<'device> {
-	buffers: HostMap<'device, [u64; 4]>,
-	images: HostMap<'device, [u64; 4]>,
+	buffers: HostMap<'device, u64, std::num::NonZeroU64>,
+	images: HostMap<'device, u64, std::num::NonZeroU64>,
+	image_planes: HostMap<'device, [u64; 3], std::num::NonZeroU64>,
 }
 
 impl<'device> Associations<'device> {
 	pub fn new(host: HostMemory<'device>) -> Self {
 		Self {
-			buffers: HostMap::new(host),
-			images: HostMap::new(host),
-		}
-	}
-
-	fn registry(&self, resource: Resource) -> (&HostMap<'device, [u64; 4]>, u64) {
-		match resource {
-			Resource::Buffer(buffer) => (&self.buffers, buffer.as_raw()),
-			Resource::Image(image) => (&self.images, image.as_raw()),
-		}
-	}
-
-	fn registry_mut(&mut self, resource: Resource) -> (&mut HostMap<'device, [u64; 4]>, u64) {
-		match resource {
-			Resource::Buffer(buffer) => (&mut self.buffers, buffer.as_raw()),
-			Resource::Image(image) => (&mut self.images, image.as_raw()),
+			buffers: HostMap::new_nonzero(host),
+			images: HostMap::new_nonzero(host),
+			image_planes: HostMap::new_nonzero(host),
 		}
 	}
 
 	// Keys with no claimed slot are always removed, so presence is the check.
+	#[inline]
 	pub fn associated(&self, resource: Resource) -> bool {
-		let (registry, key) = self.registry(resource);
-		registry.get(&key).is_some()
+		match resource {
+			Resource::Buffer(buffer) => self.buffers.get(&buffer.as_raw()).is_some(),
+			Resource::Image(image) => {
+				let key = image.as_raw();
+				self.images.get(&key).is_some()
+					|| (!self.image_planes.is_empty() && self.image_planes.get(&key).is_some())
+			}
+		}
 	}
 
 	/// Duplicate rule for a raw binding of `resource` at `plane`: an ordinary
 	/// claim rejects every owner, while a plane claim rejects the ordinary slot
 	/// and the matching plane slot only.
 	pub fn conflicts(&self, resource: Resource, plane: Option<vk::ImageAspectFlagBits>) -> bool {
-		let (registry, key) = self.registry(resource);
-		let Some(slots) = registry.get(&key) else {
-			return false;
-		};
-		match plane {
-			None => true,
-			Some(_) => slots[0] != 0 || slots[plane_slot(plane)] != 0,
+		match resource {
+			Resource::Buffer(buffer) => self.buffers.get(&buffer.as_raw()).is_some(),
+			Resource::Image(image) => {
+				let key = image.as_raw();
+				if self.images.get(&key).is_some() {
+					return true;
+				}
+				if self.image_planes.is_empty() {
+					return false;
+				}
+				let Some(planes) = self.image_planes.get(&key) else {
+					return false;
+				};
+				match plane {
+					None => true,
+					Some(_) => planes[plane_slot(plane) - 1] != 0,
+				}
+			}
 		}
 	}
 
+	#[inline]
 	pub fn try_reserve_for(&mut self, resource: Resource) -> Result<(), AllocError> {
-		let (registry, _) = self.registry_mut(resource);
-		registry.try_reserve(1)
+		match resource {
+			Resource::Buffer(_) => self.buffers.try_reserve(1),
+			Resource::Image(_) => self.images.try_reserve(1),
+		}
 	}
 
-	/// Reserve `additional` keys in both registries. The shared index uses this
+	#[inline]
+	pub fn try_reserve_for_plane(
+		&mut self,
+		resource: Resource,
+		plane: Option<vk::ImageAspectFlagBits>,
+	) -> Result<(), AllocError> {
+		if plane.is_some() {
+			self.image_planes.try_reserve(1)
+		} else {
+			self.try_reserve_for(resource)
+		}
+	}
+
+	/// Reserve `additional` keys in all registries. The shared index uses this
 	/// because up to `domains` uncommitted claims can be outstanding at once.
 	pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocError> {
 		self.buffers.try_reserve(additional)?;
-		self.images.try_reserve(additional)
+		self.images.try_reserve(additional)?;
+		self.image_planes.try_reserve(additional)
 	}
 
 	// Capacity for the resource key must already be reserved.
@@ -168,34 +194,72 @@ impl<'device> Associations<'device> {
 		plane: Option<vk::ImageAspectFlagBits>,
 		serial: u64,
 	) {
-		let (registry, key) = self.registry_mut(resource);
-		registry.get_or_insert_reserved_with(key, || [0; 4])[plane_slot(plane)] = serial;
+		match resource {
+			Resource::Buffer(buffer) => {
+				debug_assert!(plane.is_none());
+				self.buffers.insert_reserved(buffer.as_raw(), serial);
+			}
+			Resource::Image(image) => {
+				if plane.is_some() {
+					self
+						.image_planes
+						.get_or_insert_reserved_with(image.as_raw(), || [0; 3])[plane_slot(plane) - 1] = serial;
+				} else {
+					self.images.insert_reserved(image.as_raw(), serial);
+				}
+			}
+		}
 	}
 
 	/// Record `serial` as the ordinary owner of a newly created `resource` with
 	/// one probe. Returns false, changing nothing, when the handle is already
 	/// associated. Capacity for the key must already be reserved.
+	#[inline]
 	pub fn record_fresh(&mut self, resource: Resource, serial: u64) -> bool {
-		let (registry, key) = self.registry_mut(resource);
-		registry.insert_absent_reserved(key, [serial, 0, 0, 0])
+		match resource {
+			Resource::Buffer(buffer) => self.buffers.insert_absent_reserved(buffer.as_raw(), serial),
+			Resource::Image(image) => {
+				let key = image.as_raw();
+				if !self.image_planes.is_empty() && self.image_planes.get(&key).is_some() {
+					return false;
+				}
+				self.images.insert_absent_reserved(key, serial)
+			}
+		}
 	}
 
 	/// Release the claim owned by `serial`; other serials keep the slot so a
 	/// recycled native handle cannot lose a newer association.
+	#[inline]
 	pub fn release(
 		&mut self,
 		resource: Resource,
 		plane: Option<vk::ImageAspectFlagBits>,
 		serial: u64,
 	) {
-		let (registry, key) = self.registry_mut(resource);
-		registry.remove_if(&key, |slots| {
-			let slot = plane_slot(plane);
-			if slots[slot] == serial {
-				slots[slot] = 0;
+		match resource {
+			Resource::Buffer(buffer) => {
+				debug_assert!(plane.is_none());
+				self
+					.buffers
+					.remove_if(&buffer.as_raw(), |owner| *owner == serial);
 			}
-			slots.iter().all(|owner| *owner == 0)
-		});
+			Resource::Image(image) => {
+				if plane.is_some() {
+					let slot = plane_slot(plane) - 1;
+					self.image_planes.remove_if(&image.as_raw(), |planes| {
+						if planes[slot] == serial {
+							planes[slot] = 0;
+						}
+						planes == &[0; 3]
+					});
+				} else {
+					self
+						.images
+						.remove_if(&image.as_raw(), |owner| *owner == serial);
+				}
+			}
+		}
 	}
 }
 
@@ -211,14 +275,6 @@ pub(super) fn associated_elsewhere(allocator: &Allocator<'_>, resource: Resource
 		.is_some_and(|shared| shared.associated(resource, allocator.partition_id))
 }
 
-/// Continue a resource transaction after options, mapping PFNs and publication
-/// capacity have been admitted. The exclusive owner cannot be reentered by
-/// native callbacks, so creation does not invalidate that admission.
-///
-/// # Safety
-/// The resource is live/non-null; the caller has validated these options and
-/// reserved publication before effects. Native requirements are still queried
-/// and checked here, and association reservation remains fallible before binding.
 /// Facts an allocator-owned creation path already established for its new resource.
 #[derive(Clone, Copy)]
 pub(super) struct Created {
@@ -228,10 +284,23 @@ pub(super) struct Created {
 	pub recorded: bool,
 }
 
+/// Continue a resource transaction after options, mapping PFNs and publication
+/// capacity have been admitted. The exclusive owner cannot be reentered by
+/// native callbacks, so creation does not invalidate that admission.
+///
+/// # Safety
+/// The resource is live/non-null; the caller has validated these options and
+/// reserved publication before effects. Native requirements are still queried
+/// and checked here, and association reservation remains fallible before binding.
+#[expect(
+	clippy::too_many_arguments,
+	reason = "forward preflight metadata and resource facts directly"
+)]
 pub(super) unsafe fn allocate_prepared_resource(
 	allocator: &mut Allocator<'_>,
 	resource: Resource,
 	options: &AllocationCreateInfo,
+	pool_slot: Option<usize>,
 	preferences: (
 		vk::MemoryPropertyFlags,
 		vk::MemoryPropertyFlags,
@@ -240,7 +309,7 @@ pub(super) unsafe fn allocate_prepared_resource(
 	class: ResourceClass,
 	device_address: bool,
 	created: Option<Created>,
-) -> Result<u64, AllocError> {
+) -> Result<Published, AllocError> {
 	let (required, preferred, avoided) = preferences;
 	let recorded = created.is_some_and(|created| created.recorded);
 	if allocator.parallel.is_none() && !recorded {
@@ -294,30 +363,27 @@ pub(super) unsafe fn allocate_prepared_resource(
 		required_flags: required,
 		preferred_flags: preferred,
 	};
-	let mut dedicated = vk::MemoryDedicatedAllocateInfo::new();
-	match resource {
-		Resource::Buffer(buffer) => dedicated.buffer = buffer,
-		Resource::Image(image) => dedicated.image = image,
-	}
 	// SAFETY: matching queried requirements, exact supported dedication, and admitted class.
-	let serial = unsafe {
+	let published = unsafe {
 		allocate_managed(
 			allocator,
 			&request,
 			StorageOptions {
 				chain: &super::super::chain::ChainData::EMPTY,
-				dedicated: requirements.dedicated_supported.then_some(&dedicated),
+				dedicated_resource: requirements.dedicated_supported.then_some(resource),
 				device_address,
 				priority: options.priority,
 				within_budget: options.within_budget,
 			},
 			requirements.dedication,
 			options,
+			pool_slot,
 			class,
 			avoided,
 		)
 	}?;
-	let live = allocator.live.get_mut(&serial).expect("new allocation");
+	let live = allocator.live.get_slot_mut(published.slot);
+	let serial = live.serial;
 	live.resource = Some(resource);
 	live.class = if options.can_alias {
 		ResourceClass::Unknown
@@ -330,23 +396,24 @@ pub(super) unsafe fn allocate_prepared_resource(
 	} else if !recorded {
 		allocator.associated.record(resource, None, serial);
 	}
-	Ok(serial)
+	Ok(published)
 }
 
 pub(super) unsafe fn persistent(
 	allocator: &mut Allocator<'_>,
 	allocation: &Allocation,
 	options: &AllocationCreateInfo,
+	slot: usize,
 ) -> Result<(), AllocError> {
-	// SAFETY: unpublished unbound storage; debug mapping/checks retain no user references.
-	unsafe { guard::initialize(allocator, allocation) }?;
+	if guard::active(allocator.debug_settings) {
+		// SAFETY: unpublished unbound storage; debug mapping/checks retain no user references.
+		unsafe { guard::initialize(allocator, allocation) }?;
+	}
 	if options.persistent_map {
 		// SAFETY: caller supplies new host-visible storage with preflighted inverse PFN.
 		unsafe { map(allocator, allocation) }?;
-		let live = allocator
-			.live
-			.get_mut(&allocation.serial)
-			.expect("new allocation");
+		let live = allocator.live.get_slot_mut(slot);
+		debug_assert_eq!(live.serial, allocation.serial);
 		live.map_count = 0;
 		live.persistent = true;
 	}
@@ -379,34 +446,33 @@ unsafe fn allocate_existing(
 	if resource.is_null() {
 		return Err(AllocError::InvalidRequest("null resource"));
 	}
-	request::validate_options(allocator, options, preferences.0)?;
+	let pool_slot = request::validate_options(allocator, options, preferences.0)?;
 	if options.persistent_map {
-		require(allocator.device.fp().map_memory.is_some(), "vkMapMemory")?;
-		require(
-			allocator.device.fp().unmap_memory.is_some(),
-			"vkUnmapMemory",
-		)?;
+		allocator.require_map_ops()?;
 	}
 	allocator.reserve()?;
 	// SAFETY: caller guarantees ordinary resource semantics; unknown usage never enables a feature.
-	let serial = unsafe {
+	let published = unsafe {
 		allocate_prepared_resource(
 			allocator,
 			resource,
 			options,
+			pool_slot,
 			preferences,
 			class,
 			address,
 			None,
 		)
 	}?;
-	let mut allocation = allocator.published(serial);
-	// SAFETY: unpublished new allocation; no binding or external access exists.
-	if let Err(error) = unsafe { persistent(allocator, &allocation, options) } {
-		// SAFETY: unbound storage only; the caller's resource remains untouched.
-		unsafe { rollback_allocation(allocator, &mut allocation) }
-			.expect("preflighted allocation rollback");
-		return Err(error);
+	let mut allocation = allocator.allocation_from_live(allocator.live.get_slot(published.slot));
+	if options.persistent_map || guard::active(allocator.debug_settings) {
+		// SAFETY: unpublished new allocation; no binding or external access exists.
+		if let Err(error) = unsafe { persistent(allocator, &allocation, options, published.slot) } {
+			// SAFETY: unbound storage only; the caller's resource remains untouched.
+			unsafe { rollback_allocation(allocator, &mut allocation) }
+				.expect("preflighted allocation rollback");
+			return Err(error);
+		}
 	}
 	Ok(allocation)
 }
@@ -650,31 +716,49 @@ unsafe fn bind_resource(
 /// SAFETY: `allocation` is the fresh result for this exact `resource`, created
 /// unbound within this borrow on a preflighted legacy bind route; the caller
 /// owns the native resource and meets bind synchronization.
+#[inline(always)]
 pub(super) unsafe fn bind_prepared(
 	allocator: &mut Allocator<'_>,
 	resource: Resource,
 	allocation: &Allocation,
+	slot: usize,
+	block_index: usize,
 ) -> Result<(), AllocError> {
-	let operation = BindOperation {
-		route: RequirementsRoute::Legacy,
-		requirements_route: None,
-		resource,
-		serial: allocation.serial,
-		handle: allocation.handle,
-		native_offset: allocation.offset,
-		remaining_size: allocation.size,
-		memory_type_index: allocation.memory_type_index,
-		next: std::ptr::null(),
-		status: None,
-		plane: None,
-		alias: false,
-		claim: None,
+	// A fresh separate allocation's mapping is private/local; only a pooled block
+	// may hold a promoted shared mapping lock from synchronized operations.
+	let backing = if block_index != Published::SEPARATE {
+		let block = allocator
+			.blocks
+			.get(block_index)
+			.filter(|block| block.handle == allocation.handle)
+			.unwrap_or_else(|| {
+				allocator
+					.blocks
+					.iter()
+					.find(|block| block.handle == allocation.handle)
+					.expect("live block")
+			});
+		block.mapping.read_shared()
+	} else {
+		None
 	};
-	let backing = allocator.mapping(allocation);
 	// SAFETY: identical exclusive execution/publication route as `bind_resource`.
-	unsafe { operation.execute(allocator.device.as_device()) }?;
+	let device = allocator.device.as_device();
+	unsafe {
+		match resource {
+			Resource::Buffer(buffer) => {
+				device.bind_buffer_memory(buffer, allocation.handle, allocation.offset)?
+			}
+			Resource::Image(image) => {
+				device.bind_image_memory(image, allocation.handle, allocation.offset)?
+			}
+		}
+	}
 	drop(backing);
-	operation.commit(allocator)
+	let live = allocator.live.get_slot_mut(slot);
+	debug_assert_eq!(live.serial, allocation.serial);
+	live.bound = true;
+	Ok(())
 }
 
 pub(super) struct BindOperation<'device> {
@@ -776,7 +860,9 @@ pub(super) unsafe fn prepare_bind<'device>(
 	if raw && allocator.associated.conflicts(resource, plane) {
 		return Err(AllocError::WrongResource);
 	}
-	allocator.associated.try_reserve_for(resource)?;
+	allocator
+		.associated
+		.try_reserve_for_plane(resource, plane)?;
 	let claim = parallel::claim(
 		allocator,
 		resource,

@@ -13,13 +13,27 @@ pub(super) fn validate_types(
 	crate::mem::resource::validate_external_types(allocator.device.as_device(), types)
 }
 
+#[inline]
 pub(super) fn allocation_exports(
 	allocator: &Allocator<'_>,
 	index: u32,
-	chain: ChainData,
+	chain: &ChainData,
+) -> Result<vk::ExternalMemoryHandleTypeFlags, AllocError> {
+	let configured = allocator.external_types[index as usize];
+	if chain.next.is_null() && configured.as_raw() == 0 {
+		return Ok(vk::ExternalMemoryHandleTypeFlags::empty());
+	}
+	allocation_exports_slow(allocator, configured, chain)
+}
+
+#[cold]
+#[inline(never)]
+fn allocation_exports_slow(
+	allocator: &Allocator<'_>,
+	configured: vk::ExternalMemoryHandleTypeFlags,
+	chain: &ChainData,
 ) -> Result<vk::ExternalMemoryHandleTypeFlags, AllocError> {
 	validate_allocation_chain(allocator, chain)?;
-	let configured = allocator.external_types[index as usize];
 	if configured.as_raw() != 0 && chain.has_export {
 		return Err(AllocError::InvalidRequest(
 			"duplicate configured and chained export records",
@@ -225,7 +239,7 @@ unsafe fn external_resource_options<'options, 'a>(
 		if tail.has_export && allocator.external_types[index as usize].as_raw() != 0 {
 			continue;
 		}
-		let types = allocation_exports(allocator, index, tail)?;
+		let types = allocation_exports(allocator, index, &tail)?;
 		if types.as_raw() & required.as_raw() == required.as_raw() {
 			bits |= 1 << index;
 		}
@@ -466,7 +480,7 @@ impl Allocator<'_> {
 
 fn validate_allocation_chain(
 	allocator: &Allocator<'_>,
-	chain: ChainData,
+	chain: &ChainData,
 ) -> Result<(), AllocError> {
 	if let Some(name) = chain.import_extension
 		&& !crate::mem::resource::extension(allocator.device.as_device(), name)

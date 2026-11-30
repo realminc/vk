@@ -5,6 +5,7 @@
 //! and the same fallible placement, mapping and accounting as managed resources.
 use super::*;
 
+#[inline]
 pub(super) unsafe fn validate_buffer(
 	allocator: &Allocator<'_>,
 	info: &vk::BufferCreateInfo,
@@ -37,6 +38,7 @@ pub(super) unsafe fn validate_buffer(
 	Ok(device_address)
 }
 
+#[inline]
 pub(super) unsafe fn validate_image(
 	allocator: &Allocator<'_>,
 	info: &vk::ImageCreateInfo,
@@ -79,6 +81,7 @@ pub(super) unsafe fn validate_image(
 	Ok(class)
 }
 
+#[inline]
 pub(super) fn resource_properties(
 	allocator: &Allocator<'_>,
 	protected: bool,
@@ -101,11 +104,12 @@ pub(super) fn resource_properties(
 	}
 }
 
+#[inline]
 pub(super) fn validate_options(
 	allocator: &Allocator<'_>,
 	options: &AllocationCreateInfo,
 	required: vk::MemoryPropertyFlags,
-) -> Result<(), AllocError> {
+) -> Result<Option<usize>, AllocError> {
 	allocator.ensure_allocation()?;
 	if matches!(allocator.partition, parallel::Domain::Pool(_)) && options.pool.is_none() {
 		return Err(AllocError::InvalidRequest(
@@ -118,11 +122,13 @@ pub(super) fn validate_options(
 			"separate storage conflicts with reuse/upper placement",
 		));
 	}
-	// One admitted pool lookup serves every pool-dependent check below.
-	let pool_state = options
+	// One admitted pool lookup serves every pool-dependent check below and the
+	// subsequent allocation path under the same exclusive borrow.
+	let pool_entry = options
 		.pool
-		.map(|pool| pool::validate(allocator, pool))
+		.map(|pool| pool::validate_slot(allocator, pool))
 		.transpose()?;
+	let pool_state = pool_entry.map(|(_, state)| state);
 	if let Some(state) = pool_state {
 		if forced && state.info.block_size != 0 {
 			return Err(AllocError::UnsupportedCapability(
@@ -168,7 +174,7 @@ pub(super) fn validate_options(
 			"minimum allocation alignment must be zero or a power of two",
 		));
 	}
-	Ok(())
+	Ok(pool_entry.map(|(slot, _)| slot))
 }
 
 fn explicit(options: &AllocationCreateInfo) -> Result<(), AllocError> {
@@ -193,10 +199,10 @@ fn select(
 	if let Some(protected) = protected {
 		required = resource_properties(allocator, protected, required)?;
 	}
-	validate_options(allocator, options, required)?;
+	let pool_slot = validate_options(allocator, options, required)?;
 	let mut bits = bits & options.memory_type_bits;
-	if let Some(pool) = options.pool {
-		bits &= 1 << pool::validate(allocator, pool)?.info.memory_type_index;
+	if let Some(slot) = pool_slot {
+		bits &= 1 << allocator.pools.get_slot(slot).info.memory_type_index;
 	}
 	// Selection is independent of allocation pressure and requested storage size.
 	// Preserve the selector's required/preferred/avoided cost and native exclusions.
@@ -444,13 +450,9 @@ pub unsafe fn allocate_with_options(
 	valid_requirements(*requirements)?;
 	let (required, preferred, avoided) =
 		super::super::policy::preferences(options, false, allocator.integrated)?;
-	validate_options(allocator, options, required)?;
+	let pool_slot = validate_options(allocator, options, required)?;
 	if options.persistent_map {
-		require(allocator.device.fp().map_memory.is_some(), "vkMapMemory")?;
-		require(
-			allocator.device.fp().unmap_memory.is_some(),
-			"vkUnmapMemory",
-		)?;
+		allocator.require_map_ops()?;
 	}
 	let request = AllocRequest {
 		size: requirements.size,
@@ -461,35 +463,36 @@ pub unsafe fn allocate_with_options(
 	};
 	allocator.reserve()?;
 	// SAFETY: validated ordinary requirements; no resource-specific dedication exists.
-	let serial = unsafe {
+	let published = unsafe {
 		allocate_managed(
 			allocator,
 			&request,
 			StorageOptions {
 				chain: &super::super::chain::ChainData::EMPTY,
-				dedicated: None,
+				dedicated_resource: None,
 				device_address: allocator.buffer_device_address,
 				priority: options.priority,
 				within_budget: options.within_budget,
 			},
 			Dedication::None,
 			options,
+			pool_slot,
 			ResourceClass::Unknown,
 			avoided,
 		)
 	}?;
-	allocator
-		.live
-		.get_mut(&serial)
-		.expect("new raw allocation")
-		.can_alias = options.can_alias;
-	let mut allocation = allocator.published(serial);
-	// SAFETY: new unbound host-visible storage; inverse PFNs preflighted.
-	if let Err(error) = unsafe { binding::persistent(allocator, &allocation, options) } {
-		// SAFETY: only unpublished new storage is released, with no resource or GPU use.
-		unsafe { rollback_allocation(allocator, &mut allocation) }
-			.expect("preflighted allocation rollback");
-		return Err(error);
+	allocator.live.get_slot_mut(published.slot).can_alias = options.can_alias;
+	let mut allocation = allocator.allocation_from_live(allocator.live.get_slot(published.slot));
+	if options.persistent_map || guard::active(allocator.debug_settings) {
+		// SAFETY: new unbound host-visible storage; inverse PFNs preflighted.
+		if let Err(error) =
+			unsafe { binding::persistent(allocator, &allocation, options, published.slot) }
+		{
+			// SAFETY: only unpublished new storage is released, with no resource or GPU use.
+			unsafe { rollback_allocation(allocator, &mut allocation) }
+				.expect("preflighted allocation rollback");
+			return Err(error);
+		}
 	}
 	Ok(allocation)
 }

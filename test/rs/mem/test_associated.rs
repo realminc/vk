@@ -15,7 +15,7 @@ fn record(
 	plane: Option<vk::ImageAspectFlagBits>,
 	serial: u64,
 ) {
-	index.try_reserve_for(resource).unwrap();
+	index.try_reserve_for_plane(resource, plane).unwrap();
 	index.record(resource, plane, serial);
 }
 

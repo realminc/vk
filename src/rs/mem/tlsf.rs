@@ -17,7 +17,7 @@ use super::{
 
 use std::num::NonZeroU64;
 
-const NONE: usize = usize::MAX;
+const NONE: u32 = u32::MAX;
 const CLASSES: usize = 57;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -27,53 +27,61 @@ enum State {
 	Free,
 }
 
+// 48-byte node layout: compact u32 physical links eliminate 56-byte imul
+// indexing while keeping previous_free/next_free in dedicated integer fields
+// without read-modify-write bit packing.
 struct Node {
 	offset: u64,
 	size: u64,
-	previous: usize,
-	next: usize,
-	state: State,
-	// Taken: generation and consumer metadata. Free: previous/next free-list
-	// indices. Unused: next recycled index. These lifetimes never overlap.
+	// Taken: generation serial and consumer metadata. Free: previous/next
+	// free-list indices. Unused: next recycled index. These lifetimes never overlap.
 	// Donor: VMA TLSF Block's free-link/user-data union; integer storage keeps
 	// the Rust adaptation safe without pointer punning or narrowed generations.
 	serial: u64,
-	class: ResourceClass,
 	user_data: usize,
+	previous: u32,
+	next: u32,
+	state: State,
+	class: ResourceClass,
 }
 
 impl Node {
-	fn new(offset: u64, size: u64, previous: usize, next: usize) -> Self {
+	#[inline(always)]
+	fn new(offset: u64, size: u64, previous: u32, next: u32) -> Self {
 		Self {
 			offset,
 			size,
+			serial: 0,
+			user_data: 0,
 			previous,
 			next,
 			state: State::Taken,
-			serial: 0,
 			class: ResourceClass::Unassigned,
-			user_data: 0,
 		}
 	}
 
-	fn previous_free(&self) -> usize {
+	#[inline(always)]
+	fn previous_free(&self) -> u32 {
 		debug_assert!(self.state == State::Free);
-		self.serial as usize
+		self.serial as u32
 	}
 
-	fn set_previous_free(&mut self, index: usize) {
+	#[inline(always)]
+	fn set_previous_free(&mut self, index: u32) {
 		debug_assert!(self.state == State::Free);
-		self.serial = index as u64;
+		self.serial = u64::from(index);
 	}
 
-	fn next_free(&self) -> usize {
+	#[inline(always)]
+	fn next_free(&self) -> u32 {
 		debug_assert!(self.state != State::Taken);
-		self.user_data
+		self.user_data as u32
 	}
 
-	fn set_next_free(&mut self, index: usize) {
+	#[inline(always)]
+	fn set_next_free(&mut self, index: u32) {
 		debug_assert!(self.state != State::Taken);
-		self.user_data = index;
+		self.user_data = index as usize;
 	}
 }
 
@@ -105,22 +113,26 @@ pub(super) struct Tlsf<'callbacks> {
 	pub(super) granularity: Granularity,
 	size: u64,
 	nodes: HostVec<'callbacks, Node>,
-	head: usize,
-	tail: usize,
-	recycled: usize,
+	head: u32,
+	tail: u32,
+	recycled: u32,
 	recycled_count: usize,
-	heads: HostVec<'callbacks, usize>,
+	heads: HostVec<'callbacks, u32>,
 	first_map: u64,
 	second_maps: [u32; CLASSES],
 	free_count: usize,
 	free_bytes: u64,
 	allocations: usize,
+	linear_count: usize,
+	optimal_count: usize,
+	unknown_count: usize,
 	next_serial: u64,
 	// Reason for the most recent failed placement; meaningful only immediately
 	// after `place_resource` returns None. Never part of placement state.
 	failure: PlacementError,
 }
 
+#[inline(always)]
 fn class(size: u64) -> (usize, usize) {
 	debug_assert!(size != 0);
 	if size <= 256 {
@@ -131,12 +143,37 @@ fn class(size: u64) -> (usize, usize) {
 	}
 }
 
+#[inline(always)]
 fn list(size: u64) -> usize {
 	let (first, second) = class(size);
 	first * 32 + second
 }
 
+#[inline(always)]
+fn next_size(size: u64) -> Option<u64> {
+	if size > 256 {
+		size.checked_add(1 << (63 - size.leading_zeros() - 5))
+	} else if size > 248 {
+		Some(257)
+	} else {
+		Some(size + 8)
+	}
+}
+
+#[inline(always)]
+fn fits_simple_node(node: &Node, size: u64, align_mask: u64) -> (bool, u64) {
+	if node.size < size {
+		return (false, 0);
+	}
+	let Some(aligned) = node.offset.checked_add(align_mask) else {
+		return (false, 0);
+	};
+	let offset = aligned & !align_mask;
+	(offset - node.offset <= node.size - size, offset)
+}
+
 impl<'callbacks> Tlsf<'callbacks> {
+	#[inline(always)]
 	pub(super) fn is_empty(&self) -> bool {
 		self.allocations == 0
 	}
@@ -181,161 +218,407 @@ impl<'callbacks> Tlsf<'callbacks> {
 			free_count: 0,
 			free_bytes: 0,
 			allocations: 0,
+			linear_count: 0,
+			optimal_count: 0,
+			unknown_count: 0,
 			next_serial: 1,
 			failure: PlacementError::OutOfSpace,
 		})
 	}
 
-	#[inline]
-	fn find_free(&self, size: u64) -> Option<(usize, usize)> {
+	#[inline(always)]
+	fn needs_granularity(&self, class: ResourceClass) -> bool {
+		if self.granularity.0 == Some(1) {
+			return false;
+		}
+		match class {
+			ResourceClass::Unassigned => false,
+			ResourceClass::Buffer | ResourceClass::LinearImage => {
+				self.optimal_count != 0 || self.unknown_count != 0
+			}
+			ResourceClass::OptimalImage => self.linear_count != 0 || self.unknown_count != 0,
+			ResourceClass::UnknownImage | ResourceClass::Unknown => self.allocations != 0,
+		}
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn add_class_count(&mut self, class: ResourceClass) {
+		match class {
+			ResourceClass::Unassigned => {}
+			ResourceClass::Buffer | ResourceClass::LinearImage => self.linear_count += 1,
+			ResourceClass::OptimalImage => self.optimal_count += 1,
+			ResourceClass::UnknownImage | ResourceClass::Unknown => self.unknown_count += 1,
+		}
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn sub_class_count(&mut self, class: ResourceClass) {
+		match class {
+			ResourceClass::Unassigned => {}
+			ResourceClass::Buffer | ResourceClass::LinearImage => self.linear_count -= 1,
+			ResourceClass::OptimalImage => self.optimal_count -= 1,
+			ResourceClass::UnknownImage | ResourceClass::Unknown => self.unknown_count -= 1,
+		}
+	}
+
+	#[inline(always)]
+	fn find_free(&self, size: u64) -> (u32, usize) {
 		let (mut first, second) = class(size);
 		let mut inner = self.second_maps[first] & (u32::MAX << second);
 		if inner == 0 {
 			let higher = self.first_map & (u64::MAX << (first + 1));
 			if higher == 0 {
-				return None;
+				return (NONE, 0);
 			}
 			first = higher.trailing_zeros() as usize;
 			inner = self.second_maps[first];
 		}
 		let index = first * 32 + inner.trailing_zeros() as usize;
-		Some((self.heads[index], index))
+		(self.heads[index], index)
 	}
 
 	#[inline]
-	fn fits(&self, index: usize, size: u64, alignment: u64, class: ResourceClass) -> Option<u64> {
-		let node = &self.nodes[index];
-		let end = node.offset + node.size;
-		let mut offset = node.offset.checked_add(alignment - 1)? & !(alignment - 1);
-		if offset > end || size > end - offset {
-			return None;
+	fn find_next_bucket(&self, start: usize) -> (u32, usize) {
+		if start >= self.heads.len() {
+			return (NONE, 0);
 		}
-		// Virtual placements have no resource class. A one-byte native page also
-		// cannot be shared by disjoint regions; neither case needs neighbor reads.
-		if class == ResourceClass::Unassigned || self.granularity.0 == Some(1) {
-			return Some(offset);
+		let mut first = start >> 5;
+		let second = start & 31;
+		let mut inner = self.second_maps[first] & (u32::MAX << second);
+		if inner == 0 {
+			if first + 1 >= CLASSES {
+				return (NONE, 0);
+			}
+			let higher = self.first_map & (u64::MAX << (first + 1));
+			if higher == 0 {
+				return (NONE, 0);
+			}
+			first = higher.trailing_zeros() as usize;
+			inner = self.second_maps[first];
+		}
+		let index = first * 32 + inner.trailing_zeros() as usize;
+		(self.heads[index], index)
+	}
+
+	#[inline(always)]
+	fn fits_simple_index(&self, index: u32, size: u64, align_mask: u64) -> (u32, u64) {
+		let (ok, offset) = fits_simple_node(&self.nodes[index as usize], size, align_mask);
+		if ok { (index, offset) } else { (NONE, 0) }
+	}
+
+	#[inline]
+	fn search_list_simple(&self, mut index: u32, size: u64, align_mask: u64) -> (u32, u64) {
+		let nodes: &[_] = &self.nodes;
+		while index != NONE {
+			let current = &nodes[index as usize];
+			let (ok, offset) = fits_simple_node(current, size, align_mask);
+			if ok {
+				return (index, offset);
+			}
+			index = current.next_free();
+		}
+		(NONE, 0)
+	}
+
+	#[inline(never)]
+	fn choose_min_offset_simple(&self, size: u64, align_mask: u64) -> (u32, u64) {
+		// Donor walks backwards then materializes ascending candidates. Walking
+		// the same physical sequence forwards preserves order without a temporary Vec.
+		let nodes: &[_] = &self.nodes;
+		let tail = self.tail;
+		let mut index = self.head;
+		while index != tail {
+			let current = &nodes[index as usize];
+			if current.state == State::Free {
+				let (ok, offset) = fits_simple_node(current, size, align_mask);
+				if ok {
+					return (index, offset);
+				}
+			}
+			index = current.next;
+		}
+		self.fits_simple_index(tail, size, align_mask)
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn choose_fallback_simple(&self, next: (u32, usize), size: u64, align_mask: u64) -> (u32, u64) {
+		if next.0 == NONE {
+			return (NONE, 0);
+		}
+		let mut start = next.1 + 1;
+		loop {
+			let (head, bucket) = self.find_next_bucket(start);
+			if head == NONE {
+				return (NONE, 0);
+			}
+			let hit = self.search_list_simple(head, size, align_mask);
+			if hit.0 != NONE {
+				return hit;
+			}
+			start = bucket + 1;
+		}
+	}
+
+	#[inline]
+	fn choose_simple(&self, size: u64, align_mask: u64, strategy: PlacementStrategy) -> (u32, u64) {
+		if self.free_count == 0 {
+			return self.fits_simple_index(self.tail, size, align_mask);
+		}
+		match strategy {
+			PlacementStrategy::MinMemory => {
+				let (prev_head, _) = self.find_free(size);
+				if prev_head != NONE {
+					let hit = self.search_list_simple(prev_head, size, align_mask);
+					if hit.0 != NONE {
+						return hit;
+					}
+				}
+				let tail_hit = self.fits_simple_index(self.tail, size, align_mask);
+				if tail_hit.0 != NONE {
+					return tail_hit;
+				}
+				let next = match next_size(size) {
+					Some(next_sz) => self.find_free(next_sz),
+					None => (NONE, 0),
+				};
+				if next.0 != NONE {
+					let hit = self.search_list_simple(next.0, size, align_mask);
+					if hit.0 != NONE {
+						return hit;
+					}
+				}
+				self.choose_fallback_simple(next, size, align_mask)
+			}
+			PlacementStrategy::Default => {
+				let next = match next_size(size) {
+					Some(next_sz) => self.find_free(next_sz),
+					None => (NONE, 0),
+				};
+				if next.0 != NONE {
+					let hit = self.search_list_simple(next.0, size, align_mask);
+					if hit.0 != NONE {
+						return hit;
+					}
+				}
+				let tail_hit = self.fits_simple_index(self.tail, size, align_mask);
+				if tail_hit.0 != NONE {
+					return tail_hit;
+				}
+				let (prev_head, _) = self.find_free(size);
+				if prev_head != NONE {
+					let hit = self.search_list_simple(prev_head, size, align_mask);
+					if hit.0 != NONE {
+						return hit;
+					}
+				}
+				self.choose_fallback_simple(next, size, align_mask)
+			}
+			PlacementStrategy::MinTime => {
+				let next = match next_size(size) {
+					Some(next_sz) => self.find_free(next_sz),
+					None => (NONE, 0),
+				};
+				if next.0 != NONE {
+					let hit = self.fits_simple_index(next.0, size, align_mask);
+					if hit.0 != NONE {
+						return hit;
+					}
+				}
+				let tail_hit = self.fits_simple_index(self.tail, size, align_mask);
+				if tail_hit.0 != NONE {
+					return tail_hit;
+				}
+				if next.0 != NONE {
+					let rest = self.nodes[next.0 as usize].next_free();
+					let hit = self.search_list_simple(rest, size, align_mask);
+					if hit.0 != NONE {
+						return hit;
+					}
+				}
+				let (prev_head, _) = self.find_free(size);
+				if prev_head != NONE {
+					let hit = self.search_list_simple(prev_head, size, align_mask);
+					if hit.0 != NONE {
+						return hit;
+					}
+				}
+				self.choose_fallback_simple(next, size, align_mask)
+			}
+			PlacementStrategy::MinOffset => self.choose_min_offset_simple(size, align_mask),
+		}
+	}
+
+	fn fits_granularity(
+		&self,
+		index: u32,
+		size: u64,
+		align_mask: u64,
+		class: ResourceClass,
+	) -> (u32, u64) {
+		let node = &self.nodes[index as usize];
+		let end = node.offset + node.size;
+		let Some(aligned) = node.offset.checked_add(align_mask) else {
+			return (NONE, 0);
+		};
+		let mut offset = aligned & !align_mask;
+		if offset > end || size > end - offset {
+			return (NONE, 0);
 		}
 		if node.previous != NONE {
-			let previous = &self.nodes[node.previous];
+			let previous = &self.nodes[node.previous as usize];
 			debug_assert!(previous.state == State::Taken);
-			offset = self.granularity.after(
+			let Some(after) = self.granularity.after(
 				offset,
 				class,
 				previous.offset,
 				previous.size,
 				previous.class,
-			)?;
+			) else {
+				return (NONE, 0);
+			};
+			offset = after;
 		}
 		if offset > end || size > end - offset {
-			return None;
+			return (NONE, 0);
 		}
 		if node.next != NONE {
-			let next = &self.nodes[node.next];
+			let next = &self.nodes[node.next as usize];
 			debug_assert!(next.state == State::Taken);
 			if self
 				.granularity
 				.conflict(offset, size, class, next.offset, next.class)
 			{
-				return None;
+				return (NONE, 0);
 			}
 		}
-		Some(offset)
+		(index, offset)
 	}
 
-	fn search_list(
+	fn search_list_granularity(
 		&self,
-		node: Option<(usize, usize)>,
+		mut index: u32,
 		size: u64,
-		alignment: u64,
+		align_mask: u64,
 		class: ResourceClass,
-	) -> Option<(usize, u64)> {
-		let (mut index, _) = node?;
+	) -> (u32, u64) {
 		while index != NONE {
-			if let Some(offset) = self.fits(index, size, alignment, class) {
-				return Some((index, offset));
+			let hit = self.fits_granularity(index, size, align_mask, class);
+			if hit.0 != NONE {
+				return hit;
 			}
-			index = self.nodes[index].next_free();
+			index = self.nodes[index as usize].next_free();
 		}
-		None
+		(NONE, 0)
 	}
 
-	fn choose(
+	#[cold]
+	#[inline(never)]
+	fn choose_granularity(
 		&self,
 		size: u64,
-		alignment: u64,
+		align_mask: u64,
 		strategy: PlacementStrategy,
 		class: ResourceClass,
-	) -> Option<(usize, u64)> {
-		let tail = || {
-			self
-				.fits(self.tail, size, alignment, class)
-				.map(|offset| (self.tail, offset))
-		};
+	) -> (u32, u64) {
 		if self.free_count == 0 {
-			return tail();
+			return self.fits_granularity(self.tail, size, align_mask, class);
 		}
 		if strategy == PlacementStrategy::MinOffset {
-			// Donor walks backwards then materializes ascending candidates. Walking
-			// the same physical sequence forwards preserves order without a temporary Vec.
 			let mut index = self.head;
 			while index != self.tail {
-				if self.nodes[index].state == State::Free
-					&& let Some(offset) = self.fits(index, size, alignment, class)
-				{
-					return Some((index, offset));
+				let current = &self.nodes[index as usize];
+				if current.state == State::Free {
+					let hit = self.fits_granularity(index, size, align_mask, class);
+					if hit.0 != NONE {
+						return hit;
+					}
 				}
-				index = self.nodes[index].next;
+				index = current.next;
 			}
-			return tail();
+			return self.fits_granularity(self.tail, size, align_mask, class);
 		}
-		let next_size = if size > 256 {
-			size.checked_add(1 << (63 - size.leading_zeros() - 5))
-		} else if size > 248 {
-			Some(257)
-		} else {
-			Some(size + 8)
+		let next = match next_size(size) {
+			Some(next_sz) => self.find_free(next_sz),
+			None => (NONE, 0),
 		};
-		let next = next_size.and_then(|size| self.find_free(size));
-		// The smaller-class head is a pure bitmap query; defer it until the
-		// donor order actually reaches that list.
-		let previous = || self.find_free(size);
-		let chosen = match strategy {
+		match strategy {
+			PlacementStrategy::MinMemory => {
+				let (prev_head, _) = self.find_free(size);
+				let hit = self.search_list_granularity(prev_head, size, align_mask, class);
+				if hit.0 != NONE {
+					return hit;
+				}
+				let tail_hit = self.fits_granularity(self.tail, size, align_mask, class);
+				if tail_hit.0 != NONE {
+					return tail_hit;
+				}
+				let hit = self.search_list_granularity(next.0, size, align_mask, class);
+				if hit.0 != NONE {
+					return hit;
+				}
+			}
+			PlacementStrategy::Default => {
+				let hit = self.search_list_granularity(next.0, size, align_mask, class);
+				if hit.0 != NONE {
+					return hit;
+				}
+				let tail_hit = self.fits_granularity(self.tail, size, align_mask, class);
+				if tail_hit.0 != NONE {
+					return tail_hit;
+				}
+				let (prev_head, _) = self.find_free(size);
+				let hit = self.search_list_granularity(prev_head, size, align_mask, class);
+				if hit.0 != NONE {
+					return hit;
+				}
+			}
 			PlacementStrategy::MinTime => {
-				let head = next.and_then(|(index, _)| {
-					self
-						.fits(index, size, alignment, class)
-						.map(|offset| (index, offset))
-				});
-				head
-					.or_else(tail)
-					.or_else(|| self.search_list(next, size, alignment, class))
-					.or_else(|| self.search_list(previous(), size, alignment, class))
+				if next.0 != NONE {
+					let hit = self.fits_granularity(next.0, size, align_mask, class);
+					if hit.0 != NONE {
+						return hit;
+					}
+				}
+				let tail_hit = self.fits_granularity(self.tail, size, align_mask, class);
+				if tail_hit.0 != NONE {
+					return tail_hit;
+				}
+				if next.0 != NONE {
+					let rest = self.nodes[next.0 as usize].next_free();
+					let hit = self.search_list_granularity(rest, size, align_mask, class);
+					if hit.0 != NONE {
+						return hit;
+					}
+				}
+				let (prev_head, _) = self.find_free(size);
+				let hit = self.search_list_granularity(prev_head, size, align_mask, class);
+				if hit.0 != NONE {
+					return hit;
+				}
 			}
-			PlacementStrategy::MinMemory => self
-				.search_list(previous(), size, alignment, class)
-				.or_else(tail)
-				.or_else(|| self.search_list(next, size, alignment, class)),
-			PlacementStrategy::Default => self
-				.search_list(next, size, alignment, class)
-				.or_else(tail)
-				.or_else(|| self.search_list(previous(), size, alignment, class)),
 			PlacementStrategy::MinOffset => unreachable!(),
-		};
-		if chosen.is_some() {
-			return chosen;
 		}
-		// Preserve donor fallback order, including its bounded bucket-list scan.
-		let start = next.map_or(self.heads.len(), |(_, index)| index + 1);
-		for bucket in start..self.heads.len() {
-			if let Some(result) =
-				self.search_list(Some((self.heads[bucket], bucket)), size, alignment, class)
-			{
-				return Some(result);
+		if next.0 == NONE {
+			return (NONE, 0);
+		}
+		let mut start = next.1 + 1;
+		loop {
+			let (head, bucket) = self.find_next_bucket(start);
+			if head == NONE {
+				return (NONE, 0);
 			}
+			let hit = self.search_list_granularity(head, size, align_mask, class);
+			if hit.0 != NONE {
+				return hit;
+			}
+			start = bucket + 1;
 		}
-		None
 	}
 
+	#[inline]
 	pub(super) fn allocate(
 		&mut self,
 		size: u64,
@@ -365,6 +648,37 @@ impl<'callbacks> Tlsf<'callbacks> {
 		None
 	}
 
+	#[inline]
+	fn apply_padding(&mut self, current: u32, offset: u64, padding: u64) {
+		let current_index = current as usize;
+		let previous = self.nodes[current_index].previous;
+		debug_assert!(previous != NONE);
+		if self.nodes[previous as usize].state == State::Free {
+			let old_size = self.nodes[previous as usize].size;
+			let new_size = old_size + padding;
+			if list(old_size) != list(new_size) {
+				self.remove_free(previous);
+				self.nodes[previous as usize].size = new_size;
+				self.insert_free(previous);
+			} else {
+				self.nodes[previous as usize].size = new_size;
+				self.free_bytes += padding;
+			}
+		} else {
+			let prefix = self.node(Node::new(
+				self.nodes[current_index].offset,
+				padding,
+				previous,
+				current,
+			));
+			self.nodes[previous as usize].next = prefix;
+			self.nodes[current_index].previous = prefix;
+			self.insert_free(prefix);
+		}
+		self.nodes[current_index].offset = offset;
+		self.nodes[current_index].size -= padding;
+	}
+
 	// Generations start at one and never wrap. Only this niche-filled Option is
 	// returned in two registers: a Result is written through memory and re-read
 	// with mismatched widths by callers, which stalls store forwarding. Failure
@@ -385,127 +699,120 @@ impl<'callbacks> Tlsf<'callbacks> {
 		) else {
 			return self.fail(PlacementError::SerialExhausted);
 		};
-		if size > self.free_bytes + self.nodes[self.tail].size {
+		if size > self.free_bytes + self.nodes[self.tail as usize].size {
 			return self.fail(PlacementError::OutOfSpace);
 		}
-		let Some((current, offset)) = self.choose(size, alignment, strategy, class) else {
-			return self.fail(PlacementError::OutOfSpace);
+		let align_mask = alignment - 1;
+		let (current, offset) = if !self.needs_granularity(class) {
+			self.choose_simple(size, align_mask, strategy)
+		} else {
+			self.choose_granularity(size, align_mask, strategy, class)
 		};
+		if current == NONE {
+			return self.fail(PlacementError::OutOfSpace);
+		}
 		// At most two new nodes: alignment prefix plus suffix (including empty tail).
 		// Search has no mutations; OOM leaves placement and free-list tie order intact.
-		if self
-			.nodes
-			.try_reserve(2usize.saturating_sub(self.recycled_count))
-			.is_err()
+		let needed = 2usize.saturating_sub(self.recycled_count);
+		if needed != 0
+			&& (self.nodes.len() > (NONE as usize) - needed || self.nodes.try_reserve(needed).is_err())
 		{
 			return self.fail(PlacementError::HostAllocationFailed);
 		}
 		if current != self.tail {
 			self.remove_free(current);
 		}
-		let padding = offset - self.nodes[current].offset;
+		let current_index = current as usize;
+		let padding = offset - self.nodes[current_index].offset;
 		if padding != 0 {
-			let previous = self.nodes[current].previous;
-			debug_assert!(previous != NONE);
-			if self.nodes[previous].state == State::Free {
-				let old_list = list(self.nodes[previous].size);
-				let new_size = self.nodes[previous].size + padding;
-				if old_list != list(new_size) {
-					self.remove_free(previous);
-					self.nodes[previous].size = new_size;
-					self.insert_free(previous);
-				} else {
-					self.nodes[previous].size = new_size;
-					self.free_bytes += padding;
-				}
-			} else {
-				let prefix = self.node(Node::new(
-					self.nodes[current].offset,
-					padding,
-					previous,
-					current,
-				));
-				self.nodes[previous].next = prefix;
-				self.nodes[current].previous = prefix;
-				self.insert_free(prefix);
-			}
-			self.nodes[current].offset = offset;
-			self.nodes[current].size -= padding;
+			self.apply_padding(current, offset, padding);
 		}
-		let remaining = self.nodes[current].size - size;
+		let remaining = self.nodes[current_index].size - size;
 		if remaining != 0 || current == self.tail {
-			let next = self.nodes[current].next;
+			let next = self.nodes[current_index].next;
 			let suffix = self.node(Node::new(offset + size, remaining, current, next));
-			self.nodes[current].next = suffix;
-			self.nodes[current].size = size;
+			self.nodes[current_index].next = suffix;
+			self.nodes[current_index].size = size;
 			if current == self.tail {
 				self.tail = suffix;
-				self.nodes[suffix].state = State::Free;
+				self.nodes[suffix as usize].state = State::Free;
 			} else {
-				self.nodes[next].previous = suffix;
+				self.nodes[next as usize].previous = suffix;
 				self.insert_free(suffix);
 			}
 		}
-		self.nodes[current].state = State::Taken;
-		self.nodes[current].serial = serial.get();
-		self.nodes[current].user_data = 0;
-		self.nodes[current].class = class;
+		let node = &mut self.nodes[current_index];
+		node.state = State::Taken;
+		node.serial = serial.get();
+		node.user_data = 0;
+		node.class = class;
+		if self.granularity.0 != Some(1) {
+			self.add_class_count(class);
+		}
 		self.next_serial = next_serial;
 		self.allocations += 1;
-		Some((current, serial))
+		Some((current_index, serial))
 	}
 
-	#[inline]
-	fn node(&mut self, node: Node) -> usize {
+	#[inline(always)]
+	fn node(&mut self, node: Node) -> u32 {
 		if self.recycled == NONE {
-			let index = self.nodes.len();
+			let index = self.nodes.len() as u32;
 			self.nodes.push_reserved(node);
 			index
 		} else {
 			let index = self.recycled;
-			self.recycled = self.nodes[index].next_free();
+			self.recycled = self.nodes[index as usize].next_free();
 			self.recycled_count -= 1;
-			self.nodes[index] = node;
+			self.nodes[index as usize] = node;
 			index
 		}
 	}
 
-	#[inline]
-	fn recycle(&mut self, index: usize) {
-		self.nodes[index].state = State::Unused;
-		self.nodes[index].set_next_free(self.recycled);
+	#[inline(always)]
+	fn recycle(&mut self, index: u32) {
+		let node = &mut self.nodes[index as usize];
+		node.state = State::Unused;
+		node.set_next_free(self.recycled);
 		self.recycled = index;
 		self.recycled_count += 1;
 	}
 
 	#[inline(always)]
-	fn insert_free(&mut self, index: usize) {
-		let node = &self.nodes[index];
-		let (first, second) = class(node.size);
+	fn insert_free(&mut self, index: u32) {
+		let size = self.nodes[index as usize].size;
+		let (first, second) = class(size);
 		let bucket = first * 32 + second;
 		let head = self.heads[bucket];
-		self.nodes[index].state = State::Free;
-		self.nodes[index].set_previous_free(NONE);
-		self.nodes[index].set_next_free(head);
+		let node = &mut self.nodes[index as usize];
+		node.state = State::Free;
+		node.set_previous_free(NONE);
+		node.set_next_free(head);
 		if head != NONE {
-			self.nodes[head].set_previous_free(index);
+			self.nodes[head as usize].set_previous_free(index);
 		}
 		self.heads[bucket] = index;
 		self.first_map |= 1u64 << first;
 		self.second_maps[first] |= 1u32 << second;
 		self.free_count += 1;
-		self.free_bytes += self.nodes[index].size;
+		self.free_bytes += size;
 	}
 
 	#[inline(always)]
-	fn remove_free(&mut self, index: usize) {
-		let node = &self.nodes[index];
+	fn remove_free(&mut self, index: u32) {
+		let node = &mut self.nodes[index as usize];
 		let (previous, next, size) = (node.previous_free(), node.next_free(), node.size);
+		#[cfg(debug_assertions)]
+		{
+			node.state = State::Taken;
+			node.serial = 0;
+			node.user_data = 0;
+		}
 		if next != NONE {
-			self.nodes[next].set_previous_free(previous);
+			self.nodes[next as usize].set_previous_free(previous);
 		}
 		if previous != NONE {
-			self.nodes[previous].set_next_free(next);
+			self.nodes[previous as usize].set_next_free(next);
 		} else {
 			let (first, second) = class(size);
 			self.heads[first * 32 + second] = next;
@@ -516,30 +823,28 @@ impl<'callbacks> Tlsf<'callbacks> {
 				}
 			}
 		}
-		self.nodes[index].state = State::Taken;
-		self.nodes[index].serial = 0;
-		self.nodes[index].user_data = 0;
 		self.free_count -= 1;
 		self.free_bytes -= size;
 	}
 
-	#[inline]
-	fn merge(&mut self, current: usize, previous: usize) {
-		let node = &self.nodes[previous];
+	#[inline(always)]
+	fn merge(&mut self, current: u32, previous: u32) {
+		let node = &self.nodes[previous as usize];
 		let (offset, size, before) = (node.offset, node.size, node.previous);
-		self.nodes[current].offset = offset;
-		self.nodes[current].size += size;
-		self.nodes[current].previous = before;
+		let target = &mut self.nodes[current as usize];
+		target.offset = offset;
+		target.size += size;
+		target.previous = before;
 		if before == NONE {
 			self.head = current;
 		} else {
-			self.nodes[before].next = current;
+			self.nodes[before as usize].next = current;
 		}
 		self.recycle(previous);
 	}
 
 	/// Offset of a placement this metadata has just returned.
-	#[inline]
+	#[inline(always)]
 	pub(super) fn offset(&self, index: usize) -> u64 {
 		self.nodes[index].offset
 	}
@@ -562,14 +867,6 @@ impl<'callbacks> Tlsf<'callbacks> {
 	}
 
 	#[inline]
-	fn is_live(&self, index: usize, serial: u64) -> bool {
-		self
-			.nodes
-			.get(index)
-			.is_some_and(|node| node.state == State::Taken && node.serial == serial)
-	}
-
-	#[inline]
 	pub(super) fn free(&mut self, index: usize, serial: u64) -> Result<(), AllocError> {
 		if self.release(index, serial) {
 			Ok(())
@@ -580,23 +877,29 @@ impl<'callbacks> Tlsf<'callbacks> {
 
 	// Register-sized result for the out-of-line body; see `place_resource`.
 	fn release(&mut self, index: usize, serial: u64) -> bool {
-		if !self.is_live(index, serial) {
+		let Some(node) = self.nodes.get(index) else {
+			return false;
+		};
+		if node.state != State::Taken || node.serial != serial {
 			return false;
 		}
-		let previous = self.nodes[index].previous;
-		let next = self.nodes[index].next;
-		self.allocations -= 1;
-		if previous != NONE && self.nodes[previous].state == State::Free {
-			self.remove_free(previous);
-			self.merge(index, previous);
+		let current = index as u32;
+		let (previous, next, class) = (node.previous, node.next, node.class);
+		if self.granularity.0 != Some(1) {
+			self.sub_class_count(class);
 		}
-		if self.nodes[next].state != State::Free {
-			self.insert_free(index);
+		self.allocations -= 1;
+		if previous != NONE && self.nodes[previous as usize].state == State::Free {
+			self.remove_free(previous);
+			self.merge(current, previous);
+		}
+		if self.nodes[next as usize].state != State::Free {
+			self.insert_free(current);
 		} else if next == self.tail {
-			self.merge(next, index);
+			self.merge(next, current);
 		} else {
 			self.remove_free(next);
-			self.merge(next, index);
+			self.merge(next, current);
 			self.insert_free(next);
 		}
 		true
@@ -617,6 +920,9 @@ impl<'callbacks> Tlsf<'callbacks> {
 		self.free_count = 0;
 		self.free_bytes = 0;
 		self.allocations = 0;
+		self.linear_count = 0;
+		self.optimal_count = 0;
+		self.unknown_count = 0;
 		// Preserve the monotonic generation sequence across clear.
 	}
 
@@ -648,11 +954,11 @@ impl<'callbacks> Tlsf<'callbacks> {
 	}
 
 	pub(super) fn free_bytes(&self) -> u64 {
-		self.free_bytes + self.nodes[self.tail].size
+		self.free_bytes + self.nodes[self.tail as usize].size
 	}
 
 	pub(super) fn statistics(&self) -> VirtualBlockStats {
-		let mut largest = self.nodes[self.tail].size;
+		let mut largest = self.nodes[self.tail as usize].size;
 		for node in &self.nodes {
 			if node.state == State::Free {
 				largest = largest.max(node.size);
@@ -664,7 +970,7 @@ impl<'callbacks> Tlsf<'callbacks> {
 			allocation_count: self.allocations,
 			allocated_bytes: self.size - free_bytes,
 			free_bytes,
-			free_region_count: self.free_count + usize::from(self.nodes[self.tail].size != 0),
+			free_region_count: self.free_count + usize::from(self.nodes[self.tail as usize].size != 0),
 			largest_free_region: largest,
 		}
 	}

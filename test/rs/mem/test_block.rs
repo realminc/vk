@@ -19,6 +19,7 @@ fn block_sized(id: u64, size: u64, used: u64) -> Block<'static> {
 		export_types: vk::ExternalMemoryHandleTypeFlags::empty(),
 		priority: MemoryPriority::default(),
 		pool: None,
+		min_block_count: 0,
 		handle: vk::DeviceMemory::from_raw(id),
 		size,
 		memory_type_index: 0,

@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.13.6+1.4.365 — 2026-11-30
+
+- Optimize TLSF placement, host registries, association tracking and hot
+  create/bind/free paths while preserving all public APIs, checked generations,
+  duplicate-handle tracking, native-output admission, transactional rollback
+  and donor mapping hysteresis (threshold 7). TLSF nodes stay at 48 bytes with
+  unpacked `u32` links and dedicated `serial`/`user_data` fields,
+  `choose_simple` splits granularity-1 placement from cold granularity/fallback
+  search, `MinMemory` checks the target size class and tail before computing
+  `next_size`, `HostMap` uses `NonZeroU64` keys, `Associations` separates
+  ordinary handles from disjoint planes, single-block pooled `free`/`map`/`unmap`
+  take direct fast paths, and hot prepared-bind, padding and hysteresis helpers
+  inline into their callers.
+- On the recorded Surface Laptop 5 matrix, **44 of 44** combined workloads
+  complete below 1.0x VMA (up from 23 of 44 in 0.13.5), with 41 of 44 intervals
+  entirely below 1.0x and 29 of 44 below 0.90x. The full-matrix geometric-mean
+  vk/VMA ratio moves from 0.937x to 0.823x (virtual: 0.794x, native resources:
+  0.837x, standard pooled buffers: 0.702x, pooled images: 0.972x, separate
+  images: 0.968x, mapping lifecycle: 0.982x; range 0.609x-0.992x).
+- Requalify all 44 benchmark cells under separate Khronos core and
+  synchronization validation and pass the pinned VMA 3.4.0 differential oracles
+  (56 virtual traces, 1,024 native-model traces, 12 concurrency comparisons with
+  ASan/UBSan).
+- See the [release notes](https://github.com/realminc/vk/blob/main/docs/external/release/v0.13.6.md).
+
 ## 0.13.5+1.4.365 — 2026-11-26
 
 - Inline allocator publication and remove duplicate admission work while

@@ -475,7 +475,7 @@ fn reserve_destination(
 	}
 	let size = block.size;
 	block.mapping.write().post_alloc();
-	let serial = publish(
+	let (_serial, slot) = publish(
 		allocator,
 		Region {
 			handle: target,
@@ -490,13 +490,15 @@ fn reserve_destination(
 			class: ResourceClass::Unknown,
 		},
 	);
-	let live = allocator.live.get_mut(&serial).expect("new destination");
+	let live = allocator.live.get_slot_mut(slot);
 	live.pool = pool;
 	live.class = class;
 	live.can_alias = can_alias;
 	live.guard_size = guard_size;
 	live.guard_offset = guard_offset;
-	Ok(Some(allocator.published(serial)))
+	Ok(Some(
+		allocator.allocation_from_live(allocator.live.get_slot(slot)),
+	))
 }
 
 #[derive(Clone, Copy)]
@@ -775,7 +777,7 @@ unsafe fn plan<'allocator, 'device>(
 			sources.push_reserved(Source {
 				rank,
 				offset: live.offset,
-				serial,
+				serial: serial.get(),
 			});
 		}
 	}

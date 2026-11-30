@@ -85,6 +85,7 @@ impl<'callbacks> Linear<'callbacks> {
 		self.free_bytes
 	}
 
+	#[inline(always)]
 	pub(super) fn is_empty(&self) -> bool {
 		self.allocations == 0
 	}
@@ -248,12 +249,15 @@ impl<'callbacks> Linear<'callbacks> {
 		Some((offset, serial))
 	}
 
+	#[inline(always)]
 	fn choose_lower(&self, size: u64, alignment: u64, class: ResourceClass) -> Option<(u64, bool)> {
+		let check_granularity = self.granularity.0 != Some(1) && class != ResourceClass::Unassigned;
+		let align_mask = alignment - 1;
 		let fits = |previous: Option<&Node>, next: Option<&Node>| {
 			let base = previous.map_or(0, |node| node.offset + node.size);
 			let end = next.map_or(self.size, |node| node.offset);
-			let mut offset = base.checked_add(alignment - 1)? & !(alignment - 1);
-			if let Some(previous) = previous {
+			let mut offset = base.checked_add(align_mask)? & !align_mask;
+			if check_granularity && let Some(previous) = previous {
 				offset = self.granularity.after(
 					offset,
 					class,
@@ -265,11 +269,12 @@ impl<'callbacks> Linear<'callbacks> {
 			if offset > end || size > end - offset {
 				return None;
 			}
-			if next.is_some_and(|next| {
-				self
-					.granularity
-					.conflict(offset, size, class, next.offset, next.class)
-			}) {
+			if check_granularity
+				&& next.is_some_and(|next| {
+					self
+						.granularity
+						.conflict(offset, size, class, next.offset, next.class)
+				}) {
 				return None;
 			}
 			Some(offset)
@@ -292,10 +297,12 @@ impl<'callbacks> Linear<'callbacks> {
 		None
 	}
 
+	#[inline]
 	fn locate(&self, offset: u64, serial: u64) -> Result<(usize, usize), AllocError> {
-		for side in 0..2 {
+		let sides = if self.mode == Mode::Empty { 1 } else { 2 };
+		for side in 0..sides {
 			let vector = self.first ^ side;
-			let nodes = &self.vectors[vector];
+			let nodes: &[_] = &self.vectors[vector];
 			// Stack retirement and ring-head retirement address the live edges.
 			// Check their complete generation identity before the general search;
 			// compaction and ring swaps do not invalidate offset/generation tokens.
@@ -314,13 +321,15 @@ impl<'callbacks> Linear<'callbacks> {
 			{
 				return Ok((vector, begin));
 			}
+			let active = nodes.get(begin..).unwrap_or(&[]);
 			let found = if side == 1 && self.mode == Mode::DoubleStack {
-				nodes.binary_search_by(|node| offset.cmp(&node.offset))
+				active.binary_search_by(|node| offset.cmp(&node.offset))
 			} else {
-				nodes.binary_search_by_key(&offset, |node| node.offset)
+				active.binary_search_by_key(&offset, |node| node.offset)
 			};
-			if let Ok(index) = found {
-				let node = &self.vectors[vector][index];
+			if let Ok(relative) = found {
+				let index = begin + relative;
+				let node = &nodes[index];
 				if node.live && node.serial == serial {
 					return Ok((vector, index));
 				}
@@ -359,6 +368,7 @@ impl<'callbacks> Linear<'callbacks> {
 		Ok(())
 	}
 
+	#[inline]
 	fn cleanup(&mut self) {
 		if self.allocations == 0 {
 			self.clear();
@@ -383,18 +393,20 @@ impl<'callbacks> Linear<'callbacks> {
 			self.begin = 0;
 			self.middle = 0;
 		}
-		let second = &mut self.vectors[self.first ^ 1];
-		while self.second_null != 0 && second.last().is_some_and(|node| !node.live) {
-			second.pop();
-			self.second_null -= 1;
-		}
-		let leading = second.iter().take_while(|node| !node.live).count();
-		if leading != 0 {
-			second.remove_prefix(leading);
-			self.second_null -= leading;
-		}
-		if second.is_empty() {
-			self.mode = Mode::Empty;
+		if self.mode != Mode::Empty {
+			let second = &mut self.vectors[self.first ^ 1];
+			while self.second_null != 0 && second.last().is_some_and(|node| !node.live) {
+				second.pop();
+				self.second_null -= 1;
+			}
+			let leading = second.iter().take_while(|node| !node.live).count();
+			if leading != 0 {
+				second.remove_prefix(leading);
+				self.second_null -= leading;
+			}
+			if second.is_empty() {
+				self.mode = Mode::Empty;
+			}
 		}
 		if self.vectors[self.first].len() == self.begin {
 			self.vectors[self.first].clear();

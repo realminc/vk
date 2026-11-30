@@ -53,7 +53,46 @@ impl MemoryTypeSelector {
 		self.find_memory_type_with_preferences(request, vk::MemoryPropertyFlags::empty())
 	}
 
+	/// Validate a single already-known memory type against the same mandatory
+	/// masks, capability exclusions and heap size limit as general selection.
+	#[inline]
+	pub(super) fn validate_memory_type(
+		&self,
+		index: u32,
+		request: &AllocRequest,
+	) -> Result<u32, AllocError> {
+		if request.size == 0 || !request.alignment.is_power_of_two() {
+			return Err(AllocError::InvalidRequest(
+				"size must be nonzero and alignment a power of two",
+			));
+		}
+		if index >= self.properties.memory_type_count {
+			return Err(AllocError::NoCompatibleMemoryType);
+		}
+		let bit = 1u32 << index;
+		if request.memory_type_bits & self.allowed_bits & bit == 0 {
+			return Err(AllocError::NoCompatibleMemoryType);
+		}
+		let memory = self.properties.memory_types[index as usize];
+		let heap = self.properties.memory_heaps[memory.heap_index as usize];
+		let flags = memory.property_flags.as_raw();
+		let required = request.required_flags.as_raw();
+		let protected = vk::MemoryPropertyFlagBits::PROTECTED_BIT.as_raw();
+		let coherent = vk::MemoryPropertyFlagBits::DEVICE_COHERENT_BIT_AMD.as_raw();
+		let tile = vk::MemoryHeapFlagBits::TILE_MEMORY_BIT_QCOM.as_raw();
+		if flags & required != required
+			|| heap.flags.as_raw() & tile != 0
+			|| (!self.device_coherent && flags & coherent != 0)
+			|| (flags & protected != 0 && required & protected == 0)
+			|| request.size > heap.size
+		{
+			return Err(AllocError::NoCompatibleMemoryType);
+		}
+		Ok(index)
+	}
+
 	/// Required flags are mandatory; cost counts missing preferred and present avoided bits.
+	#[inline]
 	pub fn find_memory_type_with_preferences(
 		&self,
 		request: &AllocRequest,
@@ -64,18 +103,36 @@ impl MemoryTypeSelector {
 				"size must be nonzero and alignment a power of two",
 			));
 		}
-		let mut best = None;
-		let mut cost = u32::MAX;
-		let required = request.required_flags.as_raw();
-		let preferred = request.preferred_flags.as_raw();
-		let avoided = avoided.as_raw();
-		let protected = vk::MemoryPropertyFlagBits::PROTECTED_BIT.as_raw();
-		let coherent = vk::MemoryPropertyFlagBits::DEVICE_COHERENT_BIT_AMD.as_raw();
-		let tile = vk::MemoryHeapFlagBits::TILE_MEMORY_BIT_QCOM.as_raw();
 		// Visit only admitted bits, still in increasing index order for ties.
 		let mut bits = request.memory_type_bits
 			& self.allowed_bits
 			& (u32::MAX >> (32 - self.properties.memory_type_count));
+		if bits == 0 {
+			return Err(AllocError::NoCompatibleMemoryType);
+		}
+		let required = request.required_flags.as_raw();
+		let protected = vk::MemoryPropertyFlagBits::PROTECTED_BIT.as_raw();
+		let coherent = vk::MemoryPropertyFlagBits::DEVICE_COHERENT_BIT_AMD.as_raw();
+		let tile = vk::MemoryHeapFlagBits::TILE_MEMORY_BIT_QCOM.as_raw();
+		if bits & (bits - 1) == 0 {
+			let i = bits.trailing_zeros();
+			let memory = self.properties.memory_types[i as usize];
+			let heap = self.properties.memory_heaps[memory.heap_index as usize];
+			let flags = memory.property_flags.as_raw();
+			if flags & required != required
+				|| heap.flags.as_raw() & tile != 0
+				|| (!self.device_coherent && flags & coherent != 0)
+				|| (flags & protected != 0 && required & protected == 0)
+				|| request.size > heap.size
+			{
+				return Err(AllocError::NoCompatibleMemoryType);
+			}
+			return Ok(i);
+		}
+		let mut best = None;
+		let mut cost = u32::MAX;
+		let preferred = request.preferred_flags.as_raw();
+		let avoided = avoided.as_raw();
 		while bits != 0 {
 			let i = bits.trailing_zeros();
 			bits &= bits - 1;

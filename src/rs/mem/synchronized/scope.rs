@@ -126,8 +126,8 @@ impl Selection<'_> {
 }
 
 struct State<'device> {
-	live: HostMap<'device, Live<'device>>,
-	native_handles: HostMap<'device, ()>,
+	live: HostMap<'device, Live<'device>, std::num::NonZeroU64>,
+	native_handles: HostMap<'device, (), std::num::NonZeroU64>,
 	blocks: HostVec<'device, Block<'device>>,
 	next_serial: u64,
 	live_count: usize,
@@ -406,10 +406,10 @@ fn new_child<'device>(root: &Allocator<'device>, domain: Domain) -> Allocator<'d
 		},
 		owner: root.owner,
 		next_serial: root.next_serial,
-		live: HostMap::new(root.host),
-		native_handles: HostMap::new(root.host),
+		live: HostMap::new_nonzero(root.host),
+		native_handles: HostMap::new_nonzero(root.host),
 		associated: binding::Associations::new(root.host),
-		pools: HostMap::new(root.host),
+		pools: HostMap::new_nonzero(root.host),
 		blocks: HostVec::new(root.host),
 		native_count: 0,
 		native_bytes: 0,
@@ -421,6 +421,7 @@ fn new_child<'device>(root: &Allocator<'device>, domain: Domain) -> Allocator<'d
 		buffer_device_address: root.buffer_device_address,
 		memory_priority: root.memory_priority,
 		protected_memory: root.protected_memory,
+		cached_routes: root.cached_routes,
 		budget_query: root.budget_query,
 		budget_cache: root.budget_cache,
 		budget_operations: root.budget_operations,
@@ -516,8 +517,8 @@ pub(in crate::mem) unsafe fn with_domains<'device, R>(
 	let resources = resource::Resources::new(root)?;
 	let state = State {
 		live_count: root.live.len(),
-		live: std::mem::replace(&mut root.live, HostMap::new(root.host)),
-		native_handles: std::mem::replace(&mut root.native_handles, HostMap::new(root.host)),
+		live: std::mem::replace(&mut root.live, HostMap::new_nonzero(root.host)),
+		native_handles: std::mem::replace(&mut root.native_handles, HostMap::new_nonzero(root.host)),
 		associated: std::mem::replace(&mut root.associated, binding::Associations::new(root.host)),
 		blocks: std::mem::replace(&mut root.blocks, HostVec::new(root.host)),
 		next_serial: root.next_serial,

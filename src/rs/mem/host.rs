@@ -387,6 +387,16 @@ impl<'callbacks, T> HostVec<'callbacks, T> {
 	}
 }
 
+impl<T> HostVec<'_, std::mem::MaybeUninit<T>> {
+	pub fn resize_uninit_reserved(&mut self, length: usize) {
+		assert!(
+			length <= self.capacity,
+			"host metadata resize requires reserved capacity"
+		);
+		self.length = length;
+	}
+}
+
 // Restore the unread suffix if either predicate or element destruction unwinds.
 struct Retain<'vector, 'callbacks, T> {
 	vector: &'vector mut HostVec<'callbacks, T>,

@@ -85,10 +85,33 @@ struct Live<'callbacks> {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct Published {
+	pub slot: usize,
+	pub block_index: usize,
+}
+
+impl Published {
+	pub const SEPARATE: usize = usize::MAX;
+}
+
+#[derive(Clone, Copy)]
 enum RequirementsRoute {
 	Legacy,
 	Core,
 	Khr,
+}
+
+const PFN_BUFFER_OPS: u8 = 1 << 0;
+const PFN_IMAGE_OPS: u8 = 1 << 1;
+const PFN_DESTROY_BUFFER: u8 = 1 << 2;
+const PFN_DESTROY_IMAGE: u8 = 1 << 3;
+const PFN_MAP_OPS: u8 = 1 << 4;
+
+#[derive(Clone, Copy)]
+struct CachedRoutes {
+	buffer: Option<RequirementsRoute>,
+	image: Option<RequirementsRoute>,
+	flags: u8,
 }
 
 /// Device retention for an [`Allocator`]: a caller borrow or an owned shared
@@ -105,6 +128,7 @@ pub enum DeviceRetention<'device> {
 
 impl DeviceRetention<'_> {
 	/// Access the retained device context.
+	#[inline(always)]
 	pub fn as_device(&self) -> &Device {
 		match self {
 			Self::Borrowed(device) => device,
@@ -116,6 +140,7 @@ impl DeviceRetention<'_> {
 impl std::ops::Deref for DeviceRetention<'_> {
 	type Target = Device;
 
+	#[inline(always)]
 	fn deref(&self) -> &Device {
 		self.as_device()
 	}
@@ -136,11 +161,11 @@ pub struct Allocator<'device> {
 	selector: MemoryTypeSelector,
 	owner: Identity,
 	next_serial: u64,
-	live: HostMap<'device, Live<'device>>,
+	live: HostMap<'device, Live<'device>, std::num::NonZeroU64>,
 	// One key per native backing, independent of the number of placed regions.
-	native_handles: HostMap<'device, ()>,
+	native_handles: HostMap<'device, (), std::num::NonZeroU64>,
 	associated: binding::Associations<'device>,
-	pools: HostMap<'device, pool::PoolState<'device>>,
+	pools: HostMap<'device, pool::PoolState<'device>, std::num::NonZeroU64>,
 	blocks: HostVec<'device, Block<'device>>,
 	native_count: usize,
 	native_bytes: u64,
@@ -152,6 +177,7 @@ pub struct Allocator<'device> {
 	buffer_device_address: bool,
 	memory_priority: bool,
 	protected_memory: bool,
+	cached_routes: CachedRoutes,
 	budget_query: Option<budget::BudgetQuery>,
 	budget_cache: Option<super::BudgetSnapshot>,
 	budget_operations: u32,
@@ -255,7 +281,8 @@ impl<'device> Allocator<'device> {
 	/// Construct retaining one shared device context.
 	///
 	/// The allocator owns an `Arc` clone of the device, so it may outlive its
-	/// construction scope and be adopted or destroyed on another thread.
+	/// construction scope and travel to a dedicated cleanup thread; it never creates a second
+	/// device identity.
 	/// Follows [`Self::new`]; callback forms stay borrowed-only.
 	///
 	/// # Safety
@@ -276,11 +303,34 @@ impl<'device> Allocator<'device> {
 	) -> Result<Allocator<'a>, AllocError> {
 		let mut selector = MemoryTypeSelector::new(properties, atom)?;
 		selector.device_coherent = super::resource::device_coherent_memory(device.as_device());
-		require(device.fp().allocate_memory.is_some(), "vkAllocateMemory")?;
-		require(device.fp().free_memory.is_some(), "vkFreeMemory")?;
+		let fp = device.fp();
+		require(fp.allocate_memory.is_some(), "vkAllocateMemory")?;
+		require(fp.free_memory.is_some(), "vkFreeMemory")?;
 		let buffer_device_address = super::resource::buffer_device_address(device.as_device());
 		let memory_priority = super::resource::memory_priority(device.as_device());
 		let protected_memory = super::resource::protected_memory(device.as_device());
+		let mut route_flags = 0_u8;
+		if fp.create_buffer.is_some() && fp.destroy_buffer.is_some() && fp.bind_buffer_memory.is_some()
+		{
+			route_flags |= PFN_BUFFER_OPS;
+		}
+		if fp.create_image.is_some() && fp.destroy_image.is_some() && fp.bind_image_memory.is_some() {
+			route_flags |= PFN_IMAGE_OPS;
+		}
+		if fp.destroy_buffer.is_some() && fp.free_memory.is_some() {
+			route_flags |= PFN_DESTROY_BUFFER;
+		}
+		if fp.destroy_image.is_some() && fp.free_memory.is_some() {
+			route_flags |= PFN_DESTROY_IMAGE;
+		}
+		if fp.map_memory.is_some() && fp.unmap_memory.is_some() {
+			route_flags |= PFN_MAP_OPS;
+		}
+		let cached_routes = CachedRoutes {
+			buffer: Self::compute_requirements_route(device.as_device(), false).ok(),
+			image: Self::compute_requirements_route(device.as_device(), true).ok(),
+			flags: route_flags,
+		};
 		Ok(Allocator {
 			host: HostMemory::default(),
 			device,
@@ -292,10 +342,10 @@ impl<'device> Allocator<'device> {
 			selector,
 			owner: Identity::new()?,
 			next_serial: 1,
-			live: HostMap::new(HostMemory::default()),
-			native_handles: HostMap::new(HostMemory::default()),
+			live: HostMap::new_nonzero(HostMemory::default()),
+			native_handles: HostMap::new_nonzero(HostMemory::default()),
 			associated: binding::Associations::new(HostMemory::default()),
-			pools: HostMap::new(HostMemory::default()),
+			pools: HostMap::new_nonzero(HostMemory::default()),
 			blocks: HostVec::new(HostMemory::default()),
 			native_count: 0,
 			native_bytes: 0,
@@ -307,6 +357,7 @@ impl<'device> Allocator<'device> {
 			buffer_device_address,
 			memory_priority,
 			protected_memory,
+			cached_routes,
 			budget_query: None,
 			budget_cache: None,
 			budget_operations: 0,
@@ -622,10 +673,10 @@ impl<'device> Allocator<'device> {
 		// every allocator-owned host buffer as well as native effects.
 		let host = unsafe { HostMemory::new_from_callbacks(callbacks) }?;
 		self.host = host;
-		self.live = HostMap::new(host);
-		self.native_handles = HostMap::new(host);
+		self.live = HostMap::new_nonzero(host);
+		self.native_handles = HostMap::new_nonzero(host);
 		self.associated = binding::Associations::new(host);
-		self.pools = HostMap::new(host);
+		self.pools = HostMap::new_nonzero(host);
 		self.blocks = HostVec::new(host);
 		#[cfg(all(windows, feature = "platform-win32"))]
 		{
@@ -813,6 +864,7 @@ impl<'device> Allocator<'device> {
 		statistics(self)
 	}
 
+	#[inline(always)]
 	fn ensure_open(&self) -> Result<(), AllocError> {
 		if self.closed {
 			Err(AllocError::Closed)
@@ -821,6 +873,7 @@ impl<'device> Allocator<'device> {
 		}
 	}
 
+	#[inline(always)]
 	fn parallel_state(&self) -> Option<&parallel::Shared<'device>> {
 		// SAFETY: only with_pools installs this pointer in a privately owned child.
 		// The stable callback-owned context outlives every child, operation and
@@ -843,6 +896,7 @@ impl<'device> Allocator<'device> {
 		}
 	}
 
+	#[inline(always)]
 	fn ensure_allocation(&self) -> Result<(), AllocError> {
 		if matches!(self.partition, parallel::Domain::Block(_)) {
 			Err(AllocError::InvalidRequest(
@@ -904,12 +958,8 @@ impl<'device> Allocator<'device> {
 			serial,
 		})
 	}
-	/// Public token for a serial this allocator has just published.
-	#[inline]
-	fn published(&self, serial: u64) -> Allocation {
-		self.allocation_from_live(self.live.get(&serial).expect("published allocation"))
-	}
-	#[inline]
+
+	#[inline(always)]
 	fn allocation_from_live(&self, live: &Live<'_>) -> Allocation {
 		let memory = self.selector.properties.memory_types[live.memory_type_index as usize];
 		Allocation {
@@ -927,19 +977,47 @@ impl<'device> Allocator<'device> {
 		}
 	}
 
-	fn validate(&self, allocation: &Allocation) -> Result<&Live<'device>, AllocError> {
+	#[inline]
+	fn validate_slot(&self, allocation: &Allocation) -> Result<(usize, &Live<'device>), AllocError> {
 		self.ensure_open()?;
 		if self.owner != allocation.owner {
 			return Err(AllocError::WrongAllocator);
 		}
-		self
+		let slot = self
 			.live
-			.get(&allocation.serial)
-			.filter(|live| live.serial == allocation.serial && live.handle == allocation.handle)
-			.ok_or(AllocError::UnknownAllocation)
+			.find_slot(allocation.serial)
+			.ok_or(AllocError::UnknownAllocation)?;
+		let live = self.live.get_slot(slot);
+		if live.serial == allocation.serial && live.handle == allocation.handle {
+			Ok((slot, live))
+		} else {
+			Err(AllocError::UnknownAllocation)
+		}
 	}
 
+	#[inline]
+	fn validate(&self, allocation: &Allocation) -> Result<&Live<'device>, AllocError> {
+		self.validate_slot(allocation).map(|(_, live)| live)
+	}
+
+	#[inline]
 	fn reserve(&mut self) -> Result<(), AllocError> {
+		if !self.closed
+			&& self.parallel.is_none()
+			&& matches!(self.partition, parallel::Domain::Global)
+			&& self.next_serial != u64::MAX
+		{
+			return self
+				.live
+				.try_reserve(1)
+				.map_err(|_| AllocError::HostAllocationFailed);
+		}
+		self.reserve_slow()
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn reserve_slow(&mut self) -> Result<(), AllocError> {
 		self.ensure_open()?;
 		self.ensure_allocation()?;
 		if let Some(shared) = self.parallel_state() {
@@ -955,6 +1033,7 @@ impl<'device> Allocator<'device> {
 			.map_err(|_| AllocError::HostAllocationFailed)
 	}
 
+	#[inline(always)]
 	fn validate_size(&self, size: u64) -> Result<(), AllocError> {
 		if let Some(limit) = self.allocation_size_limit
 			&& size > limit
@@ -967,6 +1046,7 @@ impl<'device> Allocator<'device> {
 		Ok(())
 	}
 
+	#[inline]
 	fn check_native(&self, size: u64, index: u32) -> Result<(), AllocError> {
 		self.validate_size(size)?;
 		if self.native_count >= self.allocation_limit as usize {
@@ -986,8 +1066,22 @@ impl<'device> Allocator<'device> {
 		Ok(())
 	}
 
-	fn add_native(&mut self, size: u64, index: u32, memory: vk::DeviceMemory) {
-		self.native_handles.insert_reserved(memory.as_raw(), ());
+	#[inline]
+	fn try_record_native_handle(&mut self, handle: vk::DeviceMemory) -> Result<(), AllocError> {
+		if handle.is_null()
+			|| !self
+				.native_handles
+				.insert_absent_reserved(handle.as_raw(), ())
+		{
+			return Err(
+				CallError::InvalidOutput("allocator returned a null or already-live memory handle").into(),
+			);
+		}
+		Ok(())
+	}
+
+	#[inline]
+	fn finish_add_native(&mut self, size: u64, index: u32, memory: vk::DeviceMemory) {
 		let heap = self.selector.properties.memory_types[index as usize].heap_index as usize;
 		self.native_count += 1;
 		self.native_bytes += size;
@@ -1041,6 +1135,25 @@ impl<'device> Allocator<'device> {
 		}
 	}
 
+	#[inline]
+	fn mapping_for_live<'a>(
+		&'a self,
+		live: &'a Live<'device>,
+		handle: vk::DeviceMemory,
+	) -> MappingRead<'a> {
+		if live.placement.is_some() {
+			self
+				.blocks
+				.iter()
+				.find(|block| block.handle == handle)
+				.expect("live block")
+				.mapping
+				.read()
+		} else {
+			live.mapping.read()
+		}
+	}
+
 	fn mapping_owner(&self, allocation: &Allocation) -> &MappingOwner<'device> {
 		if self.live[&allocation.serial].placement.is_some() {
 			&self
@@ -1079,28 +1192,57 @@ impl<'device> Allocator<'device> {
 		self.mapping_owner_mut(allocation).write()
 	}
 
+	#[cfg(test)]
 	fn contains_memory(&self, memory: vk::DeviceMemory) -> bool {
 		self.native_handles.get(&memory.as_raw()).is_some()
 	}
 
+	#[inline(always)]
 	fn buffer_route(&self) -> Result<RequirementsRoute, AllocError> {
-		self.requirements_route(false)
+		if let Some(route) = self.cached_routes.buffer {
+			Ok(route)
+		} else {
+			self.requirements_route_slow(false)
+		}
 	}
 
-	#[inline]
-	fn requirements_route(&self, image: bool) -> Result<RequirementsRoute, AllocError> {
-		let capabilities =
-			self
-				.device
-				.as_device()
-				.capabilities()
-				.ok_or(AllocError::UnsupportedCapability(
-					"managed resources require device creation metadata",
-				))?;
-		if capabilities.api_version() < vk::API_VERSION_1_1 {
-			return self.extension_requirements_route(image);
+	#[inline(always)]
+	fn image_route(&self) -> Result<RequirementsRoute, AllocError> {
+		if let Some(route) = self.cached_routes.image {
+			Ok(route)
+		} else {
+			self.requirements_route_slow(true)
 		}
-		let fp = self.device.fp();
+	}
+
+	#[inline(always)]
+	fn requirements_route(&self, image: bool) -> Result<RequirementsRoute, AllocError> {
+		if image {
+			self.image_route()
+		} else {
+			self.buffer_route()
+		}
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn requirements_route_slow(&self, image: bool) -> Result<RequirementsRoute, AllocError> {
+		Self::compute_requirements_route(self.device.as_device(), image)
+	}
+
+	fn compute_requirements_route(
+		device: &Device,
+		image: bool,
+	) -> Result<RequirementsRoute, AllocError> {
+		let capabilities = device
+			.capabilities()
+			.ok_or(AllocError::UnsupportedCapability(
+				"managed resources require device creation metadata",
+			))?;
+		if capabilities.api_version() < vk::API_VERSION_1_1 {
+			return Self::extension_requirements_route(device, image);
+		}
+		let fp = device.fp();
 		if image {
 			require(
 				fp.get_image_memory_requirements2.is_some(),
@@ -1114,10 +1256,14 @@ impl<'device> Allocator<'device> {
 		}
 		Ok(RequirementsRoute::Core)
 	}
+
 	// Pre-1.1 devices select KHR dedication or the legacy query once per request.
 	#[cold]
-	fn extension_requirements_route(&self, image: bool) -> Result<RequirementsRoute, AllocError> {
-		let fp = self.device.fp();
+	fn extension_requirements_route(
+		device: &Device,
+		image: bool,
+	) -> Result<RequirementsRoute, AllocError> {
+		let fp = device.fp();
 		let (khr, legacy) = if image {
 			(
 				(
@@ -1141,8 +1287,8 @@ impl<'device> Allocator<'device> {
 				),
 			)
 		};
-		if super::resource::extension(self.device.as_device(), c"VK_KHR_dedicated_allocation") {
-			if !super::resource::extension(self.device.as_device(), c"VK_KHR_get_memory_requirements2") {
+		if super::resource::extension(device, c"VK_KHR_dedicated_allocation") {
+			if !super::resource::extension(device, c"VK_KHR_get_memory_requirements2") {
 				return Err(AllocError::UnsupportedCapability(
 					"dedication requires VK_KHR_get_memory_requirements2",
 				));
@@ -1153,6 +1299,93 @@ impl<'device> Allocator<'device> {
 			require(legacy.0, legacy.1)?;
 			Ok(RequirementsRoute::Legacy)
 		}
+	}
+
+	#[inline(always)]
+	fn require_buffer_ops(&self) -> Result<(), AllocError> {
+		if self.cached_routes.flags & PFN_BUFFER_OPS != 0 {
+			Ok(())
+		} else {
+			self.require_buffer_ops_slow()
+		}
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn require_buffer_ops_slow(&self) -> Result<(), AllocError> {
+		let fp = self.device.fp();
+		require(fp.create_buffer.is_some(), "vkCreateBuffer")?;
+		require(fp.destroy_buffer.is_some(), "vkDestroyBuffer")?;
+		require(fp.bind_buffer_memory.is_some(), "vkBindBufferMemory")
+	}
+
+	#[inline(always)]
+	fn require_image_ops(&self) -> Result<(), AllocError> {
+		if self.cached_routes.flags & PFN_IMAGE_OPS != 0 {
+			Ok(())
+		} else {
+			self.require_image_ops_slow()
+		}
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn require_image_ops_slow(&self) -> Result<(), AllocError> {
+		let fp = self.device.fp();
+		require(fp.create_image.is_some(), "vkCreateImage")?;
+		require(fp.destroy_image.is_some(), "vkDestroyImage")?;
+		require(fp.bind_image_memory.is_some(), "vkBindImageMemory")
+	}
+
+	#[inline(always)]
+	fn require_destroy_buffer(&self) -> Result<(), AllocError> {
+		if self.cached_routes.flags & PFN_DESTROY_BUFFER != 0 {
+			Ok(())
+		} else {
+			self.require_destroy_buffer_slow()
+		}
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn require_destroy_buffer_slow(&self) -> Result<(), AllocError> {
+		let fp = self.device.fp();
+		require(fp.destroy_buffer.is_some(), "vkDestroyBuffer")?;
+		require(fp.free_memory.is_some(), "vkFreeMemory")
+	}
+
+	#[inline(always)]
+	fn require_destroy_image(&self) -> Result<(), AllocError> {
+		if self.cached_routes.flags & PFN_DESTROY_IMAGE != 0 {
+			Ok(())
+		} else {
+			self.require_destroy_image_slow()
+		}
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn require_destroy_image_slow(&self) -> Result<(), AllocError> {
+		let fp = self.device.fp();
+		require(fp.destroy_image.is_some(), "vkDestroyImage")?;
+		require(fp.free_memory.is_some(), "vkFreeMemory")
+	}
+
+	#[inline(always)]
+	fn require_map_ops(&self) -> Result<(), AllocError> {
+		if self.cached_routes.flags & PFN_MAP_OPS != 0 {
+			Ok(())
+		} else {
+			self.require_map_ops_slow()
+		}
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn require_map_ops_slow(&self) -> Result<(), AllocError> {
+		let fp = self.device.fp();
+		require(fp.map_memory.is_some(), "vkMapMemory")?;
+		require(fp.unmap_memory.is_some(), "vkUnmapMemory")
 	}
 }
 
@@ -1193,13 +1426,13 @@ pub unsafe fn allocate(
 	allocator.ensure_default()?;
 	allocator.reserve()?;
 	// SAFETY: caller provides the requirements and ordinary allocation semantics.
-	let serial = unsafe {
+	let published = unsafe {
 		allocate_storage(
 			allocator,
 			request,
 			StorageOptions {
 				chain: &super::chain::ChainData::EMPTY,
-				dedicated: None,
+				dedicated_resource: None,
 				device_address: allocator.buffer_device_address,
 				priority: MemoryPriority::default(),
 				within_budget: false,
@@ -1207,13 +1440,15 @@ pub unsafe fn allocate(
 			vk::MemoryPropertyFlags::empty(),
 		)
 	}?;
-	let mut allocation = allocator.published(serial);
-	// SAFETY: new unbound raw storage; this helper owns unpublished initialization/rollback.
-	if let Err(error) = unsafe { guard::initialize(allocator, &allocation) } {
-		// SAFETY: initialization failed before publication; no native resource uses exist.
-		unsafe { rollback_allocation(allocator, &mut allocation) }
-			.expect("unpublished debug initialization rollback");
-		return Err(error);
+	let mut allocation = allocator.allocation_from_live(allocator.live.get_slot(published.slot));
+	if guard::active(allocator.debug_settings) {
+		// SAFETY: new unbound raw storage; this helper owns unpublished initialization/rollback.
+		if let Err(error) = unsafe { guard::initialize(allocator, &allocation) } {
+			// SAFETY: initialization failed before publication; no native resource uses exist.
+			unsafe { rollback_allocation(allocator, &mut allocation) }
+				.expect("unpublished debug initialization rollback");
+			return Err(error);
+		}
 	}
 	Ok(allocation)
 }
@@ -1221,7 +1456,7 @@ pub unsafe fn allocate(
 #[derive(Clone, Copy)]
 struct StorageOptions<'a> {
 	chain: &'a super::chain::ChainData,
-	dedicated: Option<&'a vk::MemoryDedicatedAllocateInfo<'a>>,
+	dedicated_resource: Option<Resource>,
 	device_address: bool,
 	priority: MemoryPriority,
 	within_budget: bool,
@@ -1236,29 +1471,6 @@ unsafe fn allocate_native(
 	if storage.within_budget {
 		budget::admit_native(allocator, index, size)?;
 	}
-	let export = vk::ExportMemoryAllocateInfo {
-		handle_types: allocator.external_types[index as usize],
-		p_next: storage.chain.next,
-		..Default::default()
-	};
-	let tail = if export.handle_types.as_raw() != 0 {
-		std::ptr::from_ref(&export).cast()
-	} else {
-		storage.chain.next
-	};
-	let mut dedicated = vk::MemoryDedicatedAllocateInfo {
-		buffer: storage
-			.dedicated
-			.map_or(vk::Buffer::NULL, |info| info.buffer),
-		image: storage.dedicated.map_or(vk::Image::NULL, |info| info.image),
-		..Default::default()
-	};
-	dedicated.p_next = tail;
-	let tail = if storage.dedicated.is_some() {
-		std::ptr::from_ref(&dedicated).cast()
-	} else {
-		tail
-	};
 	if let Some(flags) = storage.chain.flags
 		&& storage.device_address
 		&& flags.as_raw() & vk::MemoryAllocateFlagBits::DEVICE_ADDRESS_BIT.as_raw() == 0
@@ -1267,21 +1479,49 @@ unsafe fn allocate_native(
 			"explicit allocation flags omit required device address",
 		));
 	}
-	let flags = vk::MemoryAllocateFlagsInfo {
-		flags: vk::MemoryAllocateFlagBits::DEVICE_ADDRESS_BIT,
-		p_next: tail,
-		..Default::default()
-	};
-	let next = if storage.device_address && storage.chain.flags.is_none() {
-		std::ptr::from_ref(&flags).cast()
-	} else {
-		tail
-	};
-	let priority = vk::MemoryPriorityAllocateInfoEXT {
-		priority: storage.priority.get(),
-		p_next: next,
-		..Default::default()
-	};
+	let mut export = std::mem::MaybeUninit::<vk::ExportMemoryAllocateInfo>::uninit();
+	let mut dedicated = std::mem::MaybeUninit::<vk::MemoryDedicatedAllocateInfo>::uninit();
+	let mut flags = std::mem::MaybeUninit::<vk::MemoryAllocateFlagsInfo>::uninit();
+	let mut priority = std::mem::MaybeUninit::<vk::MemoryPriorityAllocateInfoEXT>::uninit();
+	let mut next = storage.chain.next;
+	let handle_types = allocator.external_types[index as usize];
+	if handle_types.as_raw() != 0 {
+		export.write(vk::ExportMemoryAllocateInfo {
+			handle_types,
+			p_next: next,
+			..Default::default()
+		});
+		next = export.as_ptr().cast();
+	}
+	if let Some(resource) = storage.dedicated_resource {
+		let (buffer, image) = match resource {
+			Resource::Buffer(buffer) => (buffer, vk::Image::NULL),
+			Resource::Image(image) => (vk::Buffer::NULL, image),
+		};
+		dedicated.write(vk::MemoryDedicatedAllocateInfo {
+			p_next: next,
+			buffer,
+			image,
+			..Default::default()
+		});
+		next = dedicated.as_ptr().cast();
+	}
+	if storage.device_address && storage.chain.flags.is_none() {
+		flags.write(vk::MemoryAllocateFlagsInfo {
+			flags: vk::MemoryAllocateFlagBits::DEVICE_ADDRESS_BIT,
+			p_next: next,
+			..Default::default()
+		});
+		next = flags.as_ptr().cast();
+	}
+	if allocator.memory_priority {
+		priority.write(vk::MemoryPriorityAllocateInfoEXT {
+			priority: storage.priority.get(),
+			p_next: next,
+			..Default::default()
+		});
+		next = priority.as_ptr().cast();
+	}
 	let info = vk::MemoryAllocateInfo {
 		allocation_size: if storage.chain.import_kind == super::chain::ImportKind::MetalTexture {
 			0
@@ -1289,11 +1529,7 @@ unsafe fn allocate_native(
 			size
 		},
 		memory_type_index: index,
-		p_next: if allocator.memory_priority {
-			std::ptr::from_ref(&priority).cast()
-		} else {
-			next
-		},
+		p_next: next,
 		..Default::default()
 	};
 	// Duplicate-handle detection must remain allocation-free after the driver
@@ -1316,45 +1552,73 @@ unsafe fn allocate_native(
 	Ok(handle)
 }
 
+#[cold]
+#[inline(never)]
+fn prepare_imported_storage<'device>(
+	allocator: &mut Allocator<'device>,
+	request: &AllocRequest,
+	storage: StorageOptions<'_>,
+	info: super::ImportMemoryInfo,
+) -> Result<
+	(
+		AllocRequest,
+		Option<Resource>,
+		Option<parallel::resource::Claim<'device>>,
+	),
+	AllocError,
+> {
+	if request.size > info.allocation_size {
+		return Err(AllocError::InvalidRequest(
+			"resource exceeds imported payload",
+		));
+	}
+	if storage.chain.import_kind == super::chain::ImportKind::Collection
+		&& request.size != info.allocation_size
+	{
+		return Err(AllocError::InvalidRequest(
+			"collection requires exact resource size",
+		));
+	}
+	let resource = import_resource(info.resource);
+	if let Some(resource) = resource
+		&& binding::associated(allocator, resource)
+	{
+		return Err(AllocError::InvalidRequest(
+			"imported resource already has an allocation",
+		));
+	}
+	let claim = resource
+		.map(|resource| parallel::claim(allocator, resource, None, None))
+		.transpose()?
+		.flatten();
+	let adjusted = AllocRequest {
+		size: info.allocation_size,
+		memory_type_bits: request.memory_type_bits & info.memory_type_bits,
+		..*request
+	};
+	if let Some(resource) = resource
+		&& allocator.parallel.is_none()
+	{
+		allocator.associated.try_reserve_for(resource)?;
+	}
+	Ok((adjusted, resource, claim))
+}
+
+#[inline(never)]
 unsafe fn allocate_storage(
 	allocator: &mut Allocator<'_>,
 	request: &AllocRequest,
 	storage: StorageOptions<'_>,
 	avoided: vk::MemoryPropertyFlags,
-) -> Result<u64, AllocError> {
+) -> Result<Published, AllocError> {
 	allocator.ensure_open()?;
-	let imported = storage.chain.import_info;
-	if let Some(info) = imported {
-		if request.size > info.allocation_size {
-			return Err(AllocError::InvalidRequest(
-				"resource exceeds imported payload",
-			));
-		}
-		if storage.chain.import_kind == super::chain::ImportKind::Collection
-			&& request.size != info.allocation_size
-		{
-			return Err(AllocError::InvalidRequest(
-				"collection requires exact resource size",
-			));
-		}
-		if let Some(resource) = import_resource(info.resource)
-			&& binding::associated(allocator, resource)
-		{
-			return Err(AllocError::InvalidRequest(
-				"imported resource already has an allocation",
-			));
-		}
-	}
-	let claim = imported
-		.and_then(|info| import_resource(info.resource))
-		.map(|resource| parallel::claim(allocator, resource, None, None))
-		.transpose()?
-		.flatten();
-	let request = &AllocRequest {
-		size: imported.map_or(request.size, |info| info.allocation_size),
-		memory_type_bits: request.memory_type_bits
-			& imported.map_or(u32::MAX, |info| info.memory_type_bits),
-		..*request
+	let imported_storage;
+	let (request, imported_resource, claim) = if let Some(info) = storage.chain.import_info {
+		let (adjusted, resource, claim) = prepare_imported_storage(allocator, request, storage, info)?;
+		imported_storage = adjusted;
+		(&imported_storage, resource, claim)
+	} else {
+		(request, None, None)
 	};
 	allocator.validate_size(request.size)?;
 	if !allocator.protected_memory
@@ -1365,21 +1629,22 @@ unsafe fn allocate_storage(
 	if allocator.native_count >= allocator.allocation_limit as usize {
 		return Err(AllocError::AllocationLimit);
 	}
-	if let Some(resource) = imported.and_then(|info| import_resource(info.resource))
-		&& allocator.parallel.is_none()
-	{
-		allocator.associated.try_reserve_for(resource)?;
-	}
 	let mut bits = request.memory_type_bits;
 	let mut last = None;
 	loop {
-		let candidate = AllocRequest {
-			memory_type_bits: bits,
-			..*request
+		let candidate_storage;
+		let candidate = if bits == request.memory_type_bits {
+			request
+		} else {
+			candidate_storage = AllocRequest {
+				memory_type_bits: bits,
+				..*request
+			};
+			&candidate_storage
 		};
 		let index = match allocator
 			.selector
-			.find_memory_type_with_preferences(&candidate, avoided)
+			.find_memory_type_with_preferences(candidate, avoided)
 		{
 			Ok(index) => index,
 			Err(error) => return Err(last.unwrap_or(error)),
@@ -1392,7 +1657,7 @@ unsafe fn allocate_storage(
 			}
 			return Err(error);
 		}
-		let exports = external::allocation_exports(allocator, index, *storage.chain)?;
+		let exports = external::allocation_exports(allocator, index, storage.chain)?;
 		// SAFETY: matching requirements, admitted chains and reserved bookkeeping.
 		let handle = match unsafe { allocate_native(allocator, request.size, index, storage) } {
 			Ok(handle) => handle,
@@ -1406,13 +1671,9 @@ unsafe fn allocate_storage(
 			}
 			Err(error) => return Err(error),
 		};
-		if handle.is_null() || allocator.contains_memory(handle) {
-			return Err(
-				CallError::InvalidOutput("allocator returned a null or already-live memory handle").into(),
-			);
-		}
-		allocator.add_native(request.size, index, handle);
-		let serial = publish(
+		allocator.try_record_native_handle(handle)?;
+		allocator.finish_add_native(request.size, index, handle);
+		let (serial, slot) = publish(
 			allocator,
 			Region {
 				handle,
@@ -1427,19 +1688,19 @@ unsafe fn allocate_storage(
 				class: ResourceClass::Unknown,
 			},
 		);
-		let live = allocator
-			.live
-			.get_mut(&serial)
-			.expect("new separate allocation");
+		let live = allocator.live.get_slot_mut(slot);
 		live.imported = storage.chain.imports;
-		live.resource = imported.and_then(|info| import_resource(info.resource));
+		live.resource = imported_resource;
 		live.export_types = exports;
 		if let Some(claim) = claim {
 			claim.commit(serial);
-		} else if let Some(resource) = live.resource {
+		} else if let Some(resource) = imported_resource {
 			allocator.associated.record(resource, None, serial);
 		}
-		return Ok(serial);
+		return Ok(Published {
+			slot,
+			block_index: Published::SEPARATE,
+		});
 	}
 }
 
@@ -1466,8 +1727,9 @@ fn memory_flags(allocator: &Allocator<'_>, index: u32) -> vk::MemoryPropertyFlag
 }
 
 #[inline(always)]
-// Returns the published serial; public tokens are built once by `published`.
-fn publish(allocator: &mut Allocator<'_>, region: Region) -> u64 {
+// Returns the published `(serial, slot)`; callers update the live slot directly
+// and build the public token via `allocation_from_live`.
+fn publish(allocator: &mut Allocator<'_>, region: Region) -> (u64, usize) {
 	let Region {
 		handle,
 		index,
@@ -1500,7 +1762,7 @@ fn publish(allocator: &mut Allocator<'_>, region: Region) -> u64 {
 	} else {
 		0
 	};
-	allocator.live.insert_new_reserved_with(serial, || Live {
+	let slot = allocator.live.insert_new_reserved_slot(serial, || Live {
 		serial,
 		pool,
 		handle,
@@ -1530,21 +1792,17 @@ fn publish(allocator: &mut Allocator<'_>, region: Region) -> u64 {
 		native_users: 0,
 		pending_binding: None,
 	});
-	serial
+	(serial, slot)
 }
 
 unsafe fn rollback_allocation(
 	allocator: &mut Allocator<'_>,
 	allocation: &mut Allocation,
 ) -> Result<(), AllocError> {
-	allocator.validate(allocation)?;
+	let (slot, _) = allocator.validate_slot(allocation)?;
 	// Unpublished storage has no consumer data to diagnose or poison; debug setup
 	// may itself have failed. Never repeat that failed operation during rollback.
-	allocator
-		.live
-		.get_mut(&allocation.serial)
-		.expect("unpublished allocation")
-		.debug_ready = false;
+	allocator.live.get_slot_mut(slot).debug_ready = false;
 	// SAFETY: callers own only new unpublished storage and already destroyed any new resource.
 	unsafe { free_region(allocator, allocation, true) }
 }
@@ -1570,7 +1828,7 @@ unsafe fn free_region(
 	release_explicit: bool,
 ) -> Result<(), AllocError> {
 	allocator.ensure_allocation()?;
-	let live = allocator.validate(allocation)?;
+	let (slot, live) = allocator.validate_slot(allocation)?;
 	if live.native_users != 0 {
 		return Err(AllocError::InvalidRequest("native operation in progress"));
 	}
@@ -1581,39 +1839,65 @@ unsafe fn free_region(
 	let plane = live.plane;
 	let pending = live.pending_binding;
 	let placement = live.placement;
+	let debug_ready = live.debug_ready;
 	let (map_count, persistent) = (live.map_count, live.persistent);
-	// Guard checks acquire and release only temporary mapping holds. The
-	// exclusive allocator borrow keeps this region and its ownership unchanged.
-	// SAFETY: caller completed all uses and ended the applicable pointer lifetimes.
-	unsafe { guard::before_free(allocator, allocation) }?;
+	if debug_ready {
+		// Guard checks acquire and release only temporary mapping holds. The
+		// exclusive allocator borrow keeps this region and its slot unchanged.
+		// SAFETY: caller completed all uses and ended the applicable pointer lifetimes.
+		unsafe { guard::before_free(allocator, allocation) }?;
+	}
+	// SAFETY: allocation was validated and guard checks completed above.
+	unsafe {
+		free_validated(
+			allocator, allocation, slot, resource, plane, pending, placement, map_count, persistent,
+		)
+	}
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn free_validated(
+	allocator: &mut Allocator<'_>,
+	allocation: &mut Allocation,
+	slot: usize,
+	resource: Option<Resource>,
+	plane: Option<vk::ImageAspectFlagBits>,
+	pending: Option<(Resource, Option<vk::ImageAspectFlagBits>)>,
+	placement: Option<Placement>,
+	map_count: u32,
+	persistent: bool,
+) -> Result<(), AllocError> {
 	let holds = map_count
 		.checked_add(u32::from(persistent))
 		.ok_or(AllocError::InvalidRange)?;
-	if holds != 0 {
-		let device = allocator.device.clone();
-		// SAFETY: ordinary free rejected explicit maps; relocation ends all counted
-		// pointer uses. The canonical shared owner releases exactly these holds.
-		unsafe {
-			allocator
-				.mapping_mut(allocation)
-				.release_many(device.as_device(), allocation.handle, holds)
-		}?;
-	}
 	if let Some(placement) = placement {
-		let block_index = allocator
-			.blocks
-			.iter()
-			.position(|b| b.handle == allocation.handle)
-			.expect("live block");
-		let domain = BlockDomain::new_from_block(&allocator.blocks[block_index]);
+		let block_index =
+			if allocator.blocks.len() == 1 && allocator.blocks[0].handle == allocation.handle {
+				0
+			} else {
+				allocator
+					.blocks
+					.iter()
+					.position(|b| b.handle == allocation.handle)
+					.expect("live block")
+			};
+		let multi_block = allocator.blocks.len() >= 2;
+		let domain = multi_block.then(|| BlockDomain::new_from_block(&allocator.blocks[block_index]));
 		let block = &mut allocator.blocks[block_index];
+		let device = allocator.device.as_device();
+		if holds != 0 {
+			// SAFETY: ordinary free rejected explicit maps; relocation ends all counted
+			// pointer uses. The canonical shared owner releases exactly these holds.
+			unsafe {
+				block
+					.mapping
+					.write()
+					.release_many(device, allocation.handle, holds)
+			}?;
+		}
 		// SAFETY: every hold belonging to this region was released above.
-		unsafe {
-			block
-				.mapping
-				.write()
-				.post_free(allocator.device.as_device(), block.handle)
-		}?;
+		unsafe { block.mapping.post_free(device, block.handle) }?;
 		block
 			.metadata
 			.free(placement)
@@ -1641,8 +1925,23 @@ unsafe fn free_region(
 			let block = allocator.blocks.remove(block_index);
 			allocator.remove_native(block.size, block.memory_type_index, block.handle);
 		}
-		domain.incrementally_sort(&mut allocator.blocks);
+		if let Some(domain) = domain {
+			domain.incrementally_sort(&mut allocator.blocks);
+		}
 	} else {
+		if holds != 0 {
+			let device = allocator.device.as_device();
+			// SAFETY: ordinary free rejected explicit maps; relocation ends all counted
+			// pointer uses. The canonical shared owner releases exactly these holds.
+			unsafe {
+				allocator
+					.live
+					.get_slot_mut(slot)
+					.mapping
+					.write()
+					.release_many(device, allocation.handle, holds)
+			}?;
+		}
 		// SAFETY: checked ownership; caller guarantees resource destruction/completion.
 		unsafe {
 			allocator
@@ -1656,7 +1955,8 @@ unsafe fn free_region(
 			allocation.handle,
 		);
 	}
-	allocator.live.discard(&allocation.serial);
+	debug_assert_eq!(allocator.live.get_slot(slot).serial, allocation.serial);
+	allocator.live.discard_at(slot);
 	if let Some(resource) = resource {
 		allocator
 			.associated
@@ -1684,10 +1984,53 @@ pub unsafe fn map(
 	allocator: &mut Allocator<'_>,
 	allocation: &Allocation,
 ) -> Result<*mut std::ffi::c_void, AllocError> {
-	let operation = native::MapOperation::prepare(allocator, allocation, true)?;
-	// SAFETY: caller meets the shared canonical operation's native/byte contract.
-	let result = unsafe { operation.execute(&mut allocator.mapping_mut(allocation)) };
-	operation.commit(allocator, result)
+	let (slot, live) = allocator.validate_slot(allocation)?;
+	if live.native_users != 0 {
+		return Err(AllocError::InvalidRequest("native operation in progress"));
+	}
+	let count = live
+		.map_count
+		.checked_add(1)
+		.ok_or(AllocError::InvalidRange)?;
+	if !allocation.is_host_visible() {
+		return Err(AllocError::NotHostVisible);
+	}
+	let pooled = live.placement.is_some();
+	let device = allocator.device.as_device();
+	let base = if pooled {
+		let block = if allocator.blocks.len() == 1 && allocator.blocks[0].handle == allocation.handle {
+			&mut allocator.blocks[0]
+		} else {
+			allocator
+				.blocks
+				.iter_mut()
+				.find(|block| block.handle == allocation.handle)
+				.expect("live block")
+		};
+		// SAFETY: exclusive owner prevents retirement; backing guard serializes map/bind; caller synchronizes byte use.
+		unsafe {
+			block
+				.mapping
+				.write()
+				.acquire(device, allocation.handle, allocation.block_size)
+		}?
+	} else {
+		// SAFETY: exclusive owner prevents retirement; backing guard serializes map/bind; caller synchronizes byte use.
+		unsafe {
+			allocator.live.get_slot_mut(slot).mapping.write().acquire(
+				device,
+				allocation.handle,
+				allocation.block_size,
+			)
+		}?
+	};
+	allocator.live.get_slot_mut(slot).map_count = count;
+	Ok(
+		base
+			.cast::<u8>()
+			.wrapping_add(allocation.offset as usize)
+			.cast(),
+	)
 }
 
 /// Release one explicit map; persistent holds and other regions remain mapped.
@@ -1697,10 +2040,38 @@ pub unsafe fn unmap(
 	allocator: &mut Allocator<'_>,
 	allocation: &Allocation,
 ) -> Result<(), AllocError> {
-	let operation = native::MapOperation::prepare(allocator, allocation, false)?;
-	// SAFETY: caller ends the checked explicit hold and its pointer uses.
-	let result = unsafe { operation.execute(&mut allocator.mapping_mut(allocation)) };
-	operation.commit(allocator, result).map(|_| ())
+	let (slot, live) = allocator.validate_slot(allocation)?;
+	if live.native_users != 0 {
+		return Err(AllocError::InvalidRequest("native operation in progress"));
+	}
+	let count = live.map_count.checked_sub(1).ok_or(AllocError::NotMapped)?;
+	let pooled = live.placement.is_some();
+	let device = allocator.device.as_device();
+	if pooled {
+		let block = if allocator.blocks.len() == 1 && allocator.blocks[0].handle == allocation.handle {
+			&mut allocator.blocks[0]
+		} else {
+			allocator
+				.blocks
+				.iter_mut()
+				.find(|block| block.handle == allocation.handle)
+				.expect("live block")
+		};
+		// SAFETY: the checked explicit hold exists and caller ends its uses.
+		unsafe { block.mapping.write().release(device, allocation.handle) }?;
+	} else {
+		// SAFETY: the checked explicit hold exists and caller ends its uses.
+		unsafe {
+			allocator
+				.live
+				.get_slot_mut(slot)
+				.mapping
+				.write()
+				.release(device, allocation.handle)
+		}?;
+	}
+	allocator.live.get_slot_mut(slot).map_count = count;
+	Ok(())
 }
 
 /// Return a region pointer only if that region has an explicit or persistent hold.
@@ -1715,7 +2086,7 @@ pub fn mapped_pointer(
 	}
 	Ok(Some(
 		allocator
-			.mapping(allocation)
+			.mapping_for_live(live, allocation.handle)
 			.pointer
 			.cast::<u8>()
 			.wrapping_add(allocation.offset as usize)
@@ -1735,8 +2106,19 @@ pub fn allocation_info(
 	allocator: &Allocator<'_>,
 	allocation: &Allocation,
 ) -> Result<AllocationInfo, AllocError> {
-	let mapped_pointer = mapped_pointer(allocator, allocation)?;
 	let live = allocator.validate(allocation)?;
+	let mapped_pointer = if live.map_count == 0 && !live.persistent {
+		None
+	} else {
+		Some(
+			allocator
+				.mapping_for_live(live, allocation.handle)
+				.pointer
+				.cast::<u8>()
+				.wrapping_add(allocation.offset as usize)
+				.cast(),
+		)
+	};
 	Ok(AllocationInfo {
 		device_memory: allocation.handle,
 		offset: allocation.offset,
@@ -1869,7 +2251,7 @@ pub unsafe fn create_buffer_with_options(
 		info.flags.as_raw() & vk::BufferCreateFlagBits::PROTECTED_BIT.as_raw() != 0,
 		required,
 	)?;
-	request::validate_options(allocator, options, required)?;
+	let pool_slot = request::validate_options(allocator, options, required)?;
 	// A null chain borrows the caller's options; keep that common case free of
 	// the large owned-options result.
 	let filtered;
@@ -1887,17 +2269,10 @@ pub unsafe fn create_buffer_with_options(
 		return Err(AllocError::AllocationLimit);
 	}
 	if options.persistent_map {
-		require(allocator.device.fp().map_memory.is_some(), "vkMapMemory")?;
-		require(
-			allocator.device.fp().unmap_memory.is_some(),
-			"vkUnmapMemory",
-		)?;
+		allocator.require_map_ops()?;
 	}
 	let route = allocator.buffer_route()?;
-	let fp = allocator.device.fp();
-	require(fp.create_buffer.is_some(), "vkCreateBuffer")?;
-	require(fp.destroy_buffer.is_some(), "vkDestroyBuffer")?;
-	require(fp.bind_buffer_memory.is_some(), "vkBindBufferMemory")?;
+	allocator.require_buffer_ops()?;
 	allocator.reserve()?;
 	// SAFETY: caller guarantees ordinary buffer valid usage; cleanup/metadata preflighted.
 	let buffer = unsafe { allocator.device.create_buffer(info, allocator.callbacks) }?;
@@ -1925,6 +2300,7 @@ pub unsafe fn create_buffer_with_options(
 			allocator,
 			Resource::Buffer(buffer),
 			options,
+			pool_slot,
 			(required, preferred, avoided),
 			ResourceClass::Buffer,
 			device_address,
@@ -1935,10 +2311,12 @@ pub unsafe fn create_buffer_with_options(
 		)
 	};
 
-	let mut allocation = match result {
-		Ok(serial) => {
-			assert!(recorded.is_none_or(|expected| expected == serial));
-			allocator.published(serial)
+	let (published, mut allocation) = match result {
+		Ok(published) => {
+			let live = allocator.live.get_slot(published.slot);
+			assert!(recorded.is_none_or(|expected| expected == live.serial));
+			let allocation = allocator.allocation_from_live(live);
+			(published, allocation)
 		}
 		Err(error) => {
 			if let Some(serial) = recorded {
@@ -1954,10 +2332,20 @@ pub unsafe fn create_buffer_with_options(
 	};
 	// SAFETY: new host-visible storage and exact unbound resource/allocation pair;
 	// publication already claimed and recorded this resource association.
-	let result =
-		unsafe { binding::persistent(allocator, &allocation, options) }.and_then(|()| unsafe {
-			binding::bind_prepared(allocator, Resource::Buffer(buffer), &allocation)
-		});
+	let persistent_result = if options.persistent_map || guard::active(allocator.debug_settings) {
+		unsafe { binding::persistent(allocator, &allocation, options, published.slot) }
+	} else {
+		Ok(())
+	};
+	let result = persistent_result.and_then(|()| unsafe {
+		binding::bind_prepared(
+			allocator,
+			Resource::Buffer(buffer),
+			&allocation,
+			published.slot,
+			published.block_index,
+		)
+	});
 	if let Err(error) = result {
 		// SAFETY: new unpublished objects only; inverse operations preflighted.
 		unsafe {
@@ -2020,6 +2408,7 @@ fn record_created(
 	})
 }
 
+#[inline]
 fn validate_policy(policy: AllocationPolicy) -> Result<(), AllocError> {
 	match policy {
 		AllocationPolicy::Pooled { block_size: 0 } => Err(AllocError::InvalidRequest(
@@ -2048,6 +2437,7 @@ enum Dedication {
 }
 
 impl Dedication {
+	#[inline(always)]
 	fn new(requirements: &vk::MemoryDedicatedRequirements) -> Self {
 		if requirements.requires_dedicated_allocation != 0 {
 			Self::Required
@@ -2073,6 +2463,7 @@ struct BlockOptions {
 	class: ResourceClass,
 	grow: bool,
 	pool: Option<u64>,
+	pool_slot: Option<usize>,
 	upper_address: bool,
 	priority: MemoryPriority,
 	within_budget: bool,
@@ -2081,24 +2472,35 @@ struct BlockOptions {
 
 // Donor: VMA BlockVector existing-block-first and smaller-block OOM retries.
 // Adaptation: caller-visible finite bounds, no global growth history/hysteresis.
+#[expect(
+	clippy::too_many_arguments,
+	reason = "forward the admitted storage and placement inputs directly"
+)]
 unsafe fn allocate_managed(
 	allocator: &mut Allocator<'_>,
 	request: &AllocRequest,
 	storage: StorageOptions<'_>,
 	dedication_policy: Dedication,
 	options: &AllocationCreateInfo,
+	pool_slot: Option<usize>,
 	class: ResourceClass,
 	avoided: vk::MemoryPropertyFlags,
-) -> Result<u64, AllocError> {
-	// One pool lookup supplies both its allocation chain and the priority that
-	// replaces the request priority for every pool-owned storage path.
-	let (pool_chain, priority) =
-		options
-			.pool
-			.map_or((super::chain::ChainData::EMPTY, storage.priority), |pool| {
-				let state = &allocator.pools[&pool.serial];
-				(state.allocation_chain, state.info.priority)
-			});
+) -> Result<Published, AllocError> {
+	// Reuse the validated pool slot to avoid re-probing and copying empty chains.
+	let pool_chain_storage;
+	let (pool_chain, priority) = match pool_slot {
+		Some(slot) => {
+			let state = allocator.pools.get_slot(slot);
+			let chain = if state.allocation_chain.next.is_null() {
+				&super::chain::ChainData::EMPTY
+			} else {
+				pool_chain_storage = state.allocation_chain;
+				&pool_chain_storage
+			};
+			(chain, state.info.priority)
+		}
+		None => (&super::chain::ChainData::EMPTY, storage.priority),
+	};
 	let chain = if let Some(chain) = &options.memory_allocate_next {
 		if !pool_chain.next.is_null() {
 			return Err(AllocError::InvalidRequest(
@@ -2107,14 +2509,13 @@ unsafe fn allocate_managed(
 		}
 		&chain.data
 	} else {
-		&pool_chain
+		pool_chain
 	};
 	let mut storage = StorageOptions {
 		chain,
 		priority,
 		..storage
 	};
-	let mut imported_dedicated = vk::MemoryDedicatedAllocateInfo::new();
 	if let Some(resource) = storage
 		.chain
 		.import_info
@@ -2136,20 +2537,12 @@ unsafe fn allocate_managed(
 				"import dedication requires core 1.1 or KHR_dedicated_allocation",
 			));
 		}
-		if let Some(existing) = storage.dedicated {
-			let matches = match resource {
-				Resource::Buffer(buffer) => existing.buffer == buffer && existing.image.is_null(),
-				Resource::Image(image) => existing.image == image && existing.buffer.is_null(),
-			};
-			if !matches {
-				return Err(AllocError::WrongResource);
-			}
+		if let Some(existing) = storage.dedicated_resource
+			&& existing != resource
+		{
+			return Err(AllocError::WrongResource);
 		}
-		match resource {
-			Resource::Buffer(buffer) => imported_dedicated.buffer = buffer,
-			Resource::Image(image) => imported_dedicated.image = image,
-		}
-		storage.dedicated = Some(&imported_dedicated);
+		storage.dedicated_resource = Some(resource);
 	}
 	if storage.chain.import_kind == super::chain::ImportKind::Host {
 		if dedication_policy == Dedication::Required {
@@ -2157,7 +2550,7 @@ unsafe fn allocate_managed(
 				"host imports forbid required resource dedication",
 			));
 		}
-		storage.dedicated = None;
+		storage.dedicated_resource = None;
 	}
 	let class = if options.can_alias {
 		ResourceClass::Unknown
@@ -2170,7 +2563,7 @@ unsafe fn allocate_managed(
 				"required resource dedication cannot alias",
 			));
 		}
-		storage.dedicated = None;
+		storage.dedicated_resource = None;
 		storage.device_address = allocator.buffer_device_address;
 		Dedication::None
 	} else {
@@ -2193,30 +2586,29 @@ unsafe fn allocate_managed(
 			));
 		}
 		if let Some(pool) = options.pool {
-			if allocator.pools[&pool.serial].info.block_size != 0 {
+			let state = allocator
+				.pools
+				.get_slot(pool_slot.expect("validated pool slot"));
+			if state.info.block_size != 0 {
 				return Err(AllocError::UnsupportedCapability(
 					"fixed pool cannot allocate separate storage",
 				));
 			}
-			let index = allocator.pools[&pool.serial].info.memory_type_index;
+			let index = state.info.memory_type_index;
 			let request = AllocRequest {
 				memory_type_bits: request.memory_type_bits & (1 << index),
 				..*request
 			};
 			// SAFETY: exact compatible pool type and caller's synchronous chain contract.
-			let serial = unsafe { allocate_storage(allocator, &request, storage, avoided) }?;
-			allocator
-				.live
-				.get_mut(&serial)
-				.expect("new separate allocation")
-				.pool = Some(pool.serial);
-			return Ok(serial);
+			let published = unsafe { allocate_storage(allocator, &request, storage, avoided) }?;
+			allocator.live.get_slot_mut(published.slot).pool = Some(pool.serial);
+			return Ok(published);
 		}
 		// SAFETY: explicit separate request, admitted tail and original requirements.
 		return unsafe { allocate_storage(allocator, request, storage, avoided) };
 	}
 
-	if options.pool.is_some() {
+	if let Some(pool_slot) = pool_slot {
 		// SAFETY: identical native requirements, chain and resource lifetime contract.
 		return unsafe {
 			pool::allocate(
@@ -2225,6 +2617,7 @@ unsafe fn allocate_managed(
 				storage,
 				dedication_policy,
 				options,
+				pool_slot,
 				class,
 				avoided,
 			)
@@ -2248,29 +2641,24 @@ unsafe fn allocate_managed(
 	if dedication_policy == Dedication::None {
 		match options.policy {
 			AllocationPolicy::Pooled { block_size } if request.size <= block_size => {
-				// SAFETY: matching native requirements and checked resource page separation.
-				return unsafe {
-					allocate_pooled(
-						allocator,
-						request,
-						avoided,
-						BlockOptions {
-							selected_type: None,
-							algorithm: AllocationAlgorithm::Tlsf,
-							allow_ring: false,
-							automatic: false,
-							block_size,
-							strategy: options.strategy,
-							class,
-							grow: !options.never_allocate,
-							pool: None,
-							upper_address: false,
-							priority: options.priority,
-							within_budget: options.within_budget,
-							prefer_mapped: super::policy::prefers_mapped(options),
-						},
-					)
+				let blocks = BlockOptions {
+					selected_type: None,
+					algorithm: AllocationAlgorithm::Tlsf,
+					allow_ring: false,
+					automatic: false,
+					block_size,
+					strategy: options.strategy,
+					class,
+					grow: !options.never_allocate,
+					pool: None,
+					pool_slot: None,
+					upper_address: false,
+					priority: options.priority,
+					within_budget: options.within_budget,
+					prefer_mapped: super::policy::prefers_mapped(options),
 				};
+				// SAFETY: matching native requirements and checked resource page separation.
+				return unsafe { allocate_pooled(allocator, request, avoided, &blocks) };
 			}
 			AllocationPolicy::Adaptive {
 				block_size,
@@ -2282,30 +2670,25 @@ unsafe fn allocate_managed(
 					}
 					let mut size = block_size;
 					while size >= request.size && size >= min_block_size {
+						let blocks = BlockOptions {
+							selected_type: None,
+							algorithm: AllocationAlgorithm::Tlsf,
+							allow_ring: false,
+							automatic: false,
+							block_size: size,
+							strategy: options.strategy,
+							class,
+							grow,
+							pool: None,
+							pool_slot: None,
+							upper_address: false,
+							priority: options.priority,
+							within_budget: options.within_budget,
+							prefer_mapped: super::policy::prefers_mapped(options),
+						};
 						// SAFETY: matching native requirements; failed attempts publish no placement.
-						match unsafe {
-							allocate_pooled(
-								allocator,
-								request,
-								avoided,
-								BlockOptions {
-									selected_type: None,
-									algorithm: AllocationAlgorithm::Tlsf,
-									allow_ring: false,
-									automatic: false,
-									block_size: size,
-									strategy: options.strategy,
-									class,
-									grow,
-									pool: None,
-									upper_address: false,
-									priority: options.priority,
-									within_budget: options.within_budget,
-									prefer_mapped: super::policy::prefers_mapped(options),
-								},
-							)
-						} {
-							Ok(serial) => return Ok(serial),
+						match unsafe { allocate_pooled(allocator, request, avoided, &blocks) } {
+							Ok(published) => return Ok(published),
 							Err(
 								AllocError::OutOfSpace
 								| AllocError::AllocationLimit
@@ -2340,37 +2723,23 @@ unsafe fn allocate_pooled(
 	allocator: &mut Allocator<'_>,
 	request: &AllocRequest,
 	avoided: vk::MemoryPropertyFlags,
-	options: BlockOptions,
-) -> Result<u64, AllocError> {
-	let BlockOptions {
-		mut selected_type,
-		algorithm,
-		allow_ring,
-		automatic,
-		block_size,
-		strategy,
-		class,
-		grow,
-		pool,
-		upper_address,
-		priority,
-		within_budget,
-		prefer_mapped,
-	} = options;
-	let exact_size = !automatic;
+	options: &BlockOptions,
+) -> Result<Published, AllocError> {
+	let mut selected_type = options.selected_type;
+	let exact_size = !options.automatic;
 	if exact_size {
-		allocator.validate_size(block_size)?;
+		allocator.validate_size(options.block_size)?;
 	}
 	let mut bits = request.memory_type_bits;
 	let mut last = None;
 	loop {
-		let candidate = AllocRequest {
-			memory_type_bits: bits,
-			..*request
-		};
 		let index = if let Some(index) = selected_type.take() {
 			index
 		} else {
+			let candidate = AllocRequest {
+				memory_type_bits: bits,
+				..*request
+			};
 			match allocator
 				.selector
 				.find_memory_type_with_preferences(&candidate, avoided)
@@ -2385,225 +2754,332 @@ unsafe fn allocate_pooled(
 			& (vk::MemoryPropertyFlagBits::HOST_VISIBLE_BIT.as_raw()
 				| vk::MemoryPropertyFlagBits::HOST_COHERENT_BIT.as_raw())
 			== vk::MemoryPropertyFlagBits::HOST_VISIBLE_BIT.as_raw();
-		let atom = if noncoherent {
-			allocator.selector.atom
+		let (alignment, reserved) = if !noncoherent && allocator.debug_settings.margin == 0 {
+			if !request.alignment.is_power_of_two() || request.size == 0 {
+				return Err(AllocError::InvalidRequest(
+					"invalid native buffer requirements",
+				));
+			}
+			(request.alignment, request.size)
 		} else {
-			1
+			let atom = if noncoherent {
+				allocator.selector.atom
+			} else {
+				1
+			};
+			let guard_size = if allocator.debug_settings.margin != 0 && guard::eligible(flags) {
+				allocator.debug_settings.margin
+			} else {
+				0
+			};
+			let data_extent = if guard_size != 0 {
+				request
+					.size
+					.checked_add(3)
+					.map(|size| size & !3)
+					.ok_or(AllocError::InvalidRange)?
+			} else {
+				request.size
+			};
+			let alignment = request
+				.alignment
+				.max(atom)
+				.max(if guard_size != 0 { 4 } else { 1 });
+			if !alignment.is_power_of_two() || !request.alignment.is_power_of_two() || request.size == 0 {
+				return Err(AllocError::InvalidRequest(
+					"invalid native buffer requirements",
+				));
+			}
+			let reserved = data_extent
+				.checked_add(guard_size)
+				.and_then(|size| size.checked_add(atom - 1))
+				.map(|v| v & !(atom - 1))
+				.ok_or(AllocError::InvalidRange)?;
+			(alignment, reserved)
 		};
-		let guard_size = if guard::eligible(flags) {
-			allocator.debug_settings.margin
-		} else {
-			0
-		};
-		let data_extent = if guard_size != 0 {
-			request
-				.size
-				.checked_add(3)
-				.map(|size| size & !3)
-				.ok_or(AllocError::InvalidRange)?
-		} else {
-			request.size
-		};
-		let alignment = request
-			.alignment
-			.max(atom)
-			.max(if guard_size != 0 { 4 } else { 1 });
-		if !alignment.is_power_of_two() || !request.alignment.is_power_of_two() || request.size == 0 {
-			return Err(AllocError::InvalidRequest(
-				"invalid native buffer requirements",
-			));
-		}
-		let reserved = data_extent
-			.checked_add(guard_size)
-			.and_then(|size| size.checked_add(atom - 1))
-			.map(|v| v & !(atom - 1))
-			.ok_or(AllocError::InvalidRange)?;
-		if reserved > block_size {
+		if reserved > options.block_size {
 			// The nominal requirement fits, but its private atom extent does not.
 			last = Some(AllocError::OutOfSpace);
 			continue;
 		}
 		let domain = BlockDomain {
 			memory_type_index: index,
-			pool,
-			automatic,
-			priority,
-			exact_size: exact_size.then_some(block_size),
+			pool: options.pool,
+			automatic: options.automatic,
+			priority: options.priority,
+			exact_size: exact_size.then_some(options.block_size),
 		};
-		// Linear vectors use only their newest block. TLSF MIN_TIME scans
-		// backward without mapping preference; every other strategy scans
-		// forward, first in the preferred mapping group, then the other.
-		let last_block = if algorithm == AllocationAlgorithm::Linear {
-			allocator
-				.blocks
-				.iter()
-				.rposition(|block| domain.contains(block))
-		} else {
-			None
-		};
-		let reverse = strategy == super::PlacementStrategy::MinTime;
-		let mapping_groups = allocator.blocks.len() > 1
-			&& algorithm == AllocationAlgorithm::Tlsf
-			&& !reverse
-			&& flags.as_raw() & vk::MemoryPropertyFlagBits::HOST_VISIBLE_BIT.as_raw() != 0;
-		for group in 0..if mapping_groups { 2 } else { 1 } {
-			for step in 0..allocator.blocks.len() {
-				let block_index = if reverse {
-					allocator.blocks.len() - 1 - step
-				} else {
-					step
-				};
-				let block = &mut allocator.blocks[block_index];
-				let is_mapped = block.mapping.is_mapped();
-				if !domain.contains(block)
-					|| (algorithm == AllocationAlgorithm::Linear && Some(block_index) != last_block)
-					|| (mapping_groups && ((group == 0) != (prefer_mapped == is_mapped)))
-				{
-					continue;
-				}
-				let (placement, offset) = match block.metadata.allocate_resource(
+		let block_count = allocator.blocks.len();
+		if block_count == 1 {
+			let block = &mut allocator.blocks[0];
+			if domain.contains(block) {
+				match block.metadata.allocate_resource(
 					reserved,
 					alignment,
-					strategy,
-					upper_address,
-					class,
+					options.strategy,
+					options.upper_address,
+					options.class,
 				) {
-					Ok(placement) => placement,
-					Err(AllocError::OutOfSpace) => continue,
+					Ok((placement, offset)) => {
+						let handle = block.handle;
+						let actual_size = block.size;
+						block.mapping.post_alloc();
+						let (_, slot) = publish(
+							allocator,
+							Region {
+								handle,
+								index,
+								size: request.size,
+								reserved_size: reserved,
+								offset,
+								alignment,
+								block_size: actual_size,
+								placement: Some(placement),
+								pool: options.pool,
+								class: options.class,
+							},
+						);
+						return Ok(Published {
+							slot,
+							block_index: 0,
+						});
+					}
+					Err(AllocError::OutOfSpace) => {}
 					Err(error) => return Err(error),
-				};
-				let handle = block.handle;
-				let actual_size = block.size;
-				// Block bookkeeping completes before publication, so the token is
-				// built directly as the return value.
-				block.mapping.write().post_alloc();
-				domain.incrementally_sort(&mut allocator.blocks);
-				return Ok(publish(
-					allocator,
-					Region {
-						handle,
-						index,
-						size: request.size,
-						reserved_size: reserved,
-						offset,
-						alignment,
-						block_size: actual_size,
-						placement: Some(placement),
-						pool,
-						class,
-					},
-				));
+				}
 			}
+		} else if block_count > 1
+			&& let Some(published) = allocate_pooled_multi(
+				allocator, request, options, index, flags, alignment, reserved, domain,
+			)? {
+			return Ok(published);
 		}
-		if let Some(pool) = pool {
-			let max = allocator.pools[&pool].info.max_block_count;
-			if max != 0
-				&& allocator
-					.blocks
-					.iter()
-					.filter(|block| block.pool == Some(pool))
-					.count()
-					>= max
-			{
-				return Err(AllocError::OutOfSpace);
-			}
-		}
-		if !grow {
-			last = Some(AllocError::OutOfSpace);
-			continue;
-		}
-		if let Err(error) = allocator.check_native(block_size, index) {
-			// A count ceiling prevents growth, not reuse of another compatible type.
-			if error == AllocError::OutOfSpace || error == AllocError::AllocationLimit {
-				last = Some(error);
-				continue;
-			}
-			return Err(error);
-		}
-		allocator
-			.blocks
-			.try_reserve(1)
-			.map_err(|_| AllocError::HostAllocationFailed)?;
-		let mut metadata = Metadata::new_native(
-			block_size,
-			algorithm,
-			allow_ring,
-			allocator.granularity,
-			allocator.host,
-		)?;
-		let (placement, offset) =
-			metadata.allocate_resource(reserved, alignment, strategy, upper_address, class)?;
-		let chain = pool.map_or(Default::default(), |serial| {
-			allocator.pools[&serial].allocation_chain
-		});
-		let export_types = external::allocation_exports(allocator, index, chain)?;
-		// SAFETY: exact ordinary block requirements and admitted native capability metadata.
-		let handle = match unsafe {
-			allocate_native(
-				allocator,
-				block_size,
-				index,
-				StorageOptions {
-					chain: &chain,
-					dedicated: None,
-					device_address: allocator.buffer_device_address,
-					priority,
-					within_budget,
-				},
-			)
+		// SAFETY: exact compatible pool/type and checked native/metadata bounds.
+		if let Some(published) = unsafe {
+			allocate_pooled_grow(
+				allocator, request, options, index, alignment, reserved, domain, &mut last,
+			)?
 		} {
-			Ok(handle) => handle,
-			Err(error)
-				if matches!(&error, AllocError::Call(native) if recoverable(native))
-					|| error == AllocError::OutOfSpace =>
-			{
-				last = Some(error);
-				continue;
-			}
-			Err(error) => return Err(error),
-		};
-		if handle.is_null() || allocator.contains_memory(handle) {
-			return Err(
-				CallError::InvalidOutput("allocator returned a null or already-live memory handle").into(),
-			);
+			return Ok(published);
 		}
-		allocator.blocks.push_reserved(Block {
-			defragmentation_hold: false,
-			automatic,
-			export_types,
-			priority,
-			pool,
-			handle,
-			size: block_size,
-			memory_type_index: index,
-			metadata,
-			mapping: MappingOwner::new_with_hysteresis(allocator.mapping_hysteresis),
-		});
-		allocator.add_native(block_size, index, handle);
+	}
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn allocate_pooled_multi(
+	allocator: &mut Allocator<'_>,
+	request: &AllocRequest,
+	options: &BlockOptions,
+	index: u32,
+	flags: vk::MemoryPropertyFlags,
+	alignment: u64,
+	reserved: u64,
+	domain: BlockDomain,
+) -> Result<Option<Published>, AllocError> {
+	// Linear vectors use only their newest block. TLSF MIN_TIME scans
+	// backward without mapping preference; every other strategy scans
+	// forward, first in the preferred mapping group, then the other.
+	let block_count = allocator.blocks.len();
+	let last_block = if options.algorithm == AllocationAlgorithm::Linear {
 		allocator
 			.blocks
-			.last_mut()
-			.expect("new pooled block")
-			.mapping
-			.write()
-			.post_alloc();
-		domain.incrementally_sort(&mut allocator.blocks);
-		return Ok(publish(
-			allocator,
-			Region {
-				handle,
-				index,
-				size: request.size,
-				reserved_size: reserved,
-				offset,
+			.iter()
+			.rposition(|block| domain.contains(block))
+	} else {
+		None
+	};
+	let reverse = options.strategy == super::PlacementStrategy::MinTime;
+	let mapping_groups = options.algorithm == AllocationAlgorithm::Tlsf
+		&& !reverse
+		&& flags.as_raw() & vk::MemoryPropertyFlagBits::HOST_VISIBLE_BIT.as_raw() != 0;
+	for group in 0..if mapping_groups { 2 } else { 1 } {
+		for step in 0..block_count {
+			let block_index = if reverse {
+				block_count - 1 - step
+			} else {
+				step
+			};
+			let block = &mut allocator.blocks[block_index];
+			if !domain.contains(block)
+				|| (options.algorithm == AllocationAlgorithm::Linear && Some(block_index) != last_block)
+				|| (mapping_groups
+					&& ((group == 0) != (options.prefer_mapped == block.mapping.is_mapped())))
+			{
+				continue;
+			}
+			let (placement, offset) = match block.metadata.allocate_resource(
+				reserved,
 				alignment,
-				block_size,
-				placement: Some(placement),
-				pool,
-				class,
-			},
-		));
+				options.strategy,
+				options.upper_address,
+				options.class,
+			) {
+				Ok(placement) => placement,
+				Err(AllocError::OutOfSpace) => continue,
+				Err(error) => return Err(error),
+			};
+			let handle = block.handle;
+			let actual_size = block.size;
+			// Block bookkeeping completes before publication, so the token is
+			// built directly as the return value.
+			block.mapping.post_alloc();
+			domain.incrementally_sort(&mut allocator.blocks);
+			let (_, slot) = publish(
+				allocator,
+				Region {
+					handle,
+					index,
+					size: request.size,
+					reserved_size: reserved,
+					offset,
+					alignment,
+					block_size: actual_size,
+					placement: Some(placement),
+					pool: options.pool,
+					class: options.class,
+				},
+			);
+			return Ok(Some(Published { slot, block_index }));
+		}
 	}
+	Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+unsafe fn allocate_pooled_grow(
+	allocator: &mut Allocator<'_>,
+	request: &AllocRequest,
+	options: &BlockOptions,
+	index: u32,
+	alignment: u64,
+	reserved: u64,
+	domain: BlockDomain,
+	last: &mut Option<AllocError>,
+) -> Result<Option<Published>, AllocError> {
+	let (max_blocks, min_block_count) = match options.pool_slot {
+		Some(slot) => {
+			let info = allocator.pools.get_slot(slot).info;
+			(info.max_block_count, info.min_block_count)
+		}
+		None => (0, 0),
+	};
+	if let Some(pool) = options.pool
+		&& max_blocks != 0
+		&& allocator
+			.blocks
+			.iter()
+			.filter(|block| block.pool == Some(pool))
+			.count()
+			>= max_blocks
+	{
+		return Err(AllocError::OutOfSpace);
+	}
+	if !options.grow {
+		*last = Some(AllocError::OutOfSpace);
+		return Ok(None);
+	}
+	if let Err(error) = allocator.check_native(options.block_size, index) {
+		// A count ceiling prevents growth, not reuse of another compatible type.
+		if error == AllocError::OutOfSpace || error == AllocError::AllocationLimit {
+			*last = Some(error);
+			return Ok(None);
+		}
+		return Err(error);
+	}
+	allocator
+		.blocks
+		.try_reserve(1)
+		.map_err(|_| AllocError::HostAllocationFailed)?;
+	let mut metadata = Metadata::new_native(
+		options.block_size,
+		options.algorithm,
+		options.allow_ring,
+		allocator.granularity,
+		allocator.host,
+	)?;
+	let (placement, offset) = metadata.allocate_resource(
+		reserved,
+		alignment,
+		options.strategy,
+		options.upper_address,
+		options.class,
+	)?;
+	let chain_storage;
+	let chain = match options.pool_slot {
+		Some(slot) => {
+			let state = allocator.pools.get_slot(slot);
+			if state.allocation_chain.next.is_null() {
+				&super::chain::ChainData::EMPTY
+			} else {
+				chain_storage = state.allocation_chain;
+				&chain_storage
+			}
+		}
+		None => &super::chain::ChainData::EMPTY,
+	};
+	let export_types = external::allocation_exports(allocator, index, chain)?;
+	// SAFETY: exact ordinary block requirements and admitted native capability metadata.
+	let handle = match unsafe {
+		allocate_native(
+			allocator,
+			options.block_size,
+			index,
+			StorageOptions {
+				chain,
+				dedicated_resource: None,
+				device_address: allocator.buffer_device_address,
+				priority: options.priority,
+				within_budget: options.within_budget,
+			},
+		)
+	} {
+		Ok(handle) => handle,
+		Err(error)
+			if matches!(&error, AllocError::Call(native) if recoverable(native))
+				|| error == AllocError::OutOfSpace =>
+		{
+			*last = Some(error);
+			return Ok(None);
+		}
+		Err(error) => return Err(error),
+	};
+	allocator.try_record_native_handle(handle)?;
+	let block_index = allocator.blocks.len();
+	allocator.blocks.push_reserved(Block {
+		defragmentation_hold: false,
+		automatic: options.automatic,
+		export_types,
+		priority: options.priority,
+		pool: options.pool,
+		min_block_count,
+		handle,
+		size: options.block_size,
+		memory_type_index: index,
+		metadata,
+		mapping: MappingOwner::new_with_hysteresis(allocator.mapping_hysteresis),
+	});
+	allocator.finish_add_native(options.block_size, index, handle);
+	allocator.blocks[block_index].mapping.post_alloc();
+	domain.incrementally_sort(&mut allocator.blocks);
+	let (_, slot) = publish(
+		allocator,
+		Region {
+			handle,
+			index,
+			size: request.size,
+			reserved_size: reserved,
+			offset,
+			alignment,
+			block_size: options.block_size,
+			placement: Some(placement),
+			pool: options.pool,
+			class: options.class,
+		},
+	);
+	Ok(Some(Published { slot, block_index }))
 }
 
 /// Destroy a matching resource pair in buffer-before-memory order with matching retained callbacks.
@@ -2616,7 +3092,7 @@ pub unsafe fn destroy_buffer(
 	allocation: &mut Allocation,
 ) -> Result<(), AllocError> {
 	allocator.ensure_allocation()?;
-	let live = allocator.validate(allocation)?;
+	let (slot, live) = allocator.validate_slot(allocation)?;
 	if live.native_users != 0 {
 		return Err(AllocError::InvalidRequest("native operation in progress"));
 	}
@@ -2626,30 +3102,29 @@ pub unsafe fn destroy_buffer(
 	if live.map_count != 0 {
 		return Err(AllocError::AlreadyMapped);
 	}
+	let resource = live.resource;
+	let plane = live.plane;
+	let pending = live.pending_binding;
+	let placement = live.placement;
 	let debug_ready = live.debug_ready;
+	let (map_count, persistent) = (live.map_count, live.persistent);
 	// Both transitions must be possible before any native destruction occurs.
-	require(
-		allocator.device.fp().destroy_buffer.is_some(),
-		"vkDestroyBuffer",
-	)?;
-	require(allocator.device.fp().free_memory.is_some(), "vkFreeMemory")?;
+	allocator.require_destroy_buffer()?;
 	// SAFETY: association/state validated; caller guarantees exact completion.
 	unsafe {
-		guard::before_free(allocator, allocation)?;
-		allocator.release_resource_claim(allocation);
+		if debug_ready {
+			guard::before_free(allocator, allocation)?;
+		}
+		if let Some(shared) = allocator.parallel_state() {
+			shared.release_resource(resource, plane, allocation.serial);
+		}
 		allocator
 			.device
 			.as_device()
 			.destroy_buffer(buffer, allocator.callbacks)?;
-		// Only guard initialization sets this flag; skip a second lookup otherwise.
-		if debug_ready {
-			allocator
-				.live
-				.get_mut(&allocation.serial)
-				.expect("validated resource allocation")
-				.debug_ready = false;
-		}
-		free(allocator, allocation)
+		free_validated(
+			allocator, allocation, slot, resource, plane, pending, placement, map_count, persistent,
+		)
 	}
 }
 
@@ -2700,7 +3175,7 @@ pub unsafe fn create_image_with_options(
 		info.flags.as_raw() & vk::ImageCreateFlagBits::PROTECTED_BIT.as_raw() != 0,
 		required,
 	)?;
-	request::validate_options(allocator, options, required)?;
+	let pool_slot = request::validate_options(allocator, options, required)?;
 	// A null chain borrows the caller's options; keep that common case free of
 	// the large owned-options result.
 	let filtered;
@@ -2711,14 +3186,10 @@ pub unsafe fn create_image_with_options(
 		filtered = unsafe { external::resource_options(allocator, options, info.p_next) }?;
 		filtered.as_ref()
 	};
-	let route = allocator.requirements_route(true)?;
-	let fp = allocator.device.fp();
-	require(fp.create_image.is_some(), "vkCreateImage")?;
-	require(fp.destroy_image.is_some(), "vkDestroyImage")?;
-	require(fp.bind_image_memory.is_some(), "vkBindImageMemory")?;
+	let route = allocator.image_route()?;
+	allocator.require_image_ops()?;
 	if options.persistent_map {
-		require(fp.map_memory.is_some(), "vkMapMemory")?;
-		require(fp.unmap_memory.is_some(), "vkUnmapMemory")?;
+		allocator.require_map_ops()?;
 	}
 	allocator.reserve()?;
 	// SAFETY: native info valid by caller contract; inverse PFNs and metadata preflighted.
@@ -2745,6 +3216,7 @@ pub unsafe fn create_image_with_options(
 			allocator,
 			Resource::Image(image),
 			options,
+			pool_slot,
 			(required, preferred, avoided),
 			class,
 			false,
@@ -2755,10 +3227,12 @@ pub unsafe fn create_image_with_options(
 		)
 	};
 
-	let mut allocation = match result {
-		Ok(serial) => {
-			assert!(recorded.is_none_or(|expected| expected == serial));
-			allocator.published(serial)
+	let (published, mut allocation) = match result {
+		Ok(published) => {
+			let live = allocator.live.get_slot(published.slot);
+			assert!(recorded.is_none_or(|expected| expected == live.serial));
+			let allocation = allocator.allocation_from_live(live);
+			(published, allocation)
 		}
 		Err(error) => {
 			if let Some(serial) = recorded {
@@ -2774,10 +3248,20 @@ pub unsafe fn create_image_with_options(
 	};
 	// SAFETY: new host-visible storage and matching unbound image/allocation pair;
 	// publication already claimed and recorded this resource association.
-	let result =
-		unsafe { binding::persistent(allocator, &allocation, options) }.and_then(|()| unsafe {
-			binding::bind_prepared(allocator, Resource::Image(image), &allocation)
-		});
+	let persistent_result = if options.persistent_map || guard::active(allocator.debug_settings) {
+		unsafe { binding::persistent(allocator, &allocation, options, published.slot) }
+	} else {
+		Ok(())
+	};
+	let result = persistent_result.and_then(|()| unsafe {
+		binding::bind_prepared(
+			allocator,
+			Resource::Image(image),
+			&allocation,
+			published.slot,
+			published.block_index,
+		)
+	});
 
 	if let Err(error) = result {
 		// SAFETY: unpublished objects only; inverse transitions preflighted.
@@ -2805,7 +3289,7 @@ pub unsafe fn destroy_image(
 	allocation: &mut Allocation,
 ) -> Result<(), AllocError> {
 	allocator.ensure_allocation()?;
-	let live = allocator.validate(allocation)?;
+	let (slot, live) = allocator.validate_slot(allocation)?;
 	if live.native_users != 0 {
 		return Err(AllocError::InvalidRequest("native operation in progress"));
 	}
@@ -2820,25 +3304,24 @@ pub unsafe fn destroy_image(
 	if live.map_count != 0 {
 		return Err(AllocError::AlreadyMapped);
 	}
+	let resource = live.resource;
+	let plane = live.plane;
+	let pending = live.pending_binding;
+	let placement = live.placement;
 	let debug_ready = live.debug_ready;
-	require(
-		allocator.device.fp().destroy_image.is_some(),
-		"vkDestroyImage",
-	)?;
-	require(allocator.device.fp().free_memory.is_some(), "vkFreeMemory")?;
+	let (map_count, persistent) = (live.map_count, live.persistent);
+	allocator.require_destroy_image()?;
 	// SAFETY: checked association/state; caller supplies exact completion.
 	unsafe {
-		guard::before_free(allocator, allocation)?;
-		allocator.release_resource_claim(allocation);
-		allocator.device.destroy_image(image, allocator.callbacks)?;
-		// Only guard initialization sets this flag; skip a second lookup otherwise.
 		if debug_ready {
-			allocator
-				.live
-				.get_mut(&allocation.serial)
-				.expect("validated resource allocation")
-				.debug_ready = false;
+			guard::before_free(allocator, allocation)?;
 		}
-		free(allocator, allocation)
+		if let Some(shared) = allocator.parallel_state() {
+			shared.release_resource(resource, plane, allocation.serial);
+		}
+		allocator.device.destroy_image(image, allocator.callbacks)?;
+		free_validated(
+			allocator, allocation, slot, resource, plane, pending, placement, map_count, persistent,
+		)
 	}
 }

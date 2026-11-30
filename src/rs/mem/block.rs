@@ -36,6 +36,7 @@ struct Hysteresis {
 }
 
 impl Hysteresis {
+	#[inline]
 	fn minor(&mut self) {
 		if self.minor < self.major {
 			self.minor += 1;
@@ -45,6 +46,7 @@ impl Hysteresis {
 		}
 	}
 
+	#[inline]
 	fn post_map(&mut self) {
 		if !self.enabled {
 			return;
@@ -61,6 +63,7 @@ impl Hysteresis {
 		}
 	}
 
+	#[inline]
 	fn post_unmap(&mut self) {
 		if !self.enabled {
 			return;
@@ -72,6 +75,7 @@ impl Hysteresis {
 		}
 	}
 
+	#[inline]
 	fn post_alloc(&mut self) {
 		if !self.enabled {
 			return;
@@ -83,6 +87,7 @@ impl Hysteresis {
 		}
 	}
 
+	#[inline]
 	fn post_free(&mut self) -> bool {
 		if !self.enabled {
 			return false;
@@ -113,10 +118,12 @@ impl Mapping {
 		}
 	}
 
+	#[inline]
 	pub fn post_alloc(&mut self) {
 		self.hysteresis.post_alloc();
 	}
 
+	#[inline]
 	pub unsafe fn post_free(
 		&mut self,
 		device: &vk::Device,
@@ -129,6 +136,8 @@ impl Mapping {
 		Ok(())
 	}
 
+	#[cold]
+	#[inline(never)]
 	pub unsafe fn clear_cache(
 		&mut self,
 		device: &vk::Device,
@@ -146,6 +155,7 @@ impl Mapping {
 		Ok(())
 	}
 
+	#[inline]
 	pub unsafe fn acquire(
 		&mut self,
 		device: &vk::Device,
@@ -158,6 +168,7 @@ impl Mapping {
 
 	// Transfer relocation holds as one checked native mapping event. Failed
 	// acquisition leaves the old reference count and source mapping unchanged.
+	#[inline]
 	pub unsafe fn acquire_many(
 		&mut self,
 		device: &vk::Device,
@@ -194,6 +205,7 @@ impl Mapping {
 		Ok(self.pointer)
 	}
 
+	#[inline]
 	pub unsafe fn release(
 		&mut self,
 		device: &vk::Device,
@@ -203,6 +215,7 @@ impl Mapping {
 		unsafe { self.release_many(device, memory, 1) }
 	}
 
+	#[inline]
 	pub unsafe fn release_many(
 		&mut self,
 		device: &vk::Device,
@@ -249,6 +262,7 @@ impl<'callbacks> MappingOwner<'callbacks> {
 
 	// Placement preference is a snapshot, not a mapping hold. Reading it must
 	// not block the vector merely because another backing's native PFN is slow.
+	#[inline]
 	pub fn is_mapped(&self) -> bool {
 		match self {
 			Self::Local(mapping) => !mapping.pointer.is_null(),
@@ -261,6 +275,37 @@ impl<'callbacks> MappingOwner<'callbacks> {
 		}
 	}
 
+	#[inline(always)]
+	pub fn post_alloc(&mut self) {
+		match self {
+			Self::Local(mapping) => mapping.post_alloc(),
+			Self::Shared(mapping) => mapping.lock().post_alloc(),
+		}
+	}
+
+	#[inline(always)]
+	pub unsafe fn post_free(
+		&mut self,
+		device: &vk::Device,
+		memory: vk::DeviceMemory,
+	) -> Result<(), AllocError> {
+		match self {
+			// SAFETY: caller owns exclusive backing state and released all region holds.
+			Self::Local(mapping) => unsafe { mapping.post_free(device, memory) },
+			// SAFETY: backing mutex serializes mapping state; caller released all region holds.
+			Self::Shared(mapping) => unsafe { mapping.lock().post_free(device, memory) },
+		}
+	}
+
+	#[inline(always)]
+	pub fn read_shared(&self) -> Option<BackingGuard<'_>> {
+		match self {
+			Self::Local(_) => None,
+			Self::Shared(mapping) => Some(mapping.lock()),
+		}
+	}
+
+	#[inline]
 	pub fn read(&self) -> MappingRead<'_> {
 		match self {
 			Self::Local(mapping) => MappingRead::Local(mapping),
@@ -268,6 +313,7 @@ impl<'callbacks> MappingOwner<'callbacks> {
 		}
 	}
 
+	#[inline]
 	pub fn write(&mut self) -> MappingWrite<'_> {
 		match self {
 			Self::Local(mapping) => MappingWrite::Local(mapping),
@@ -301,6 +347,7 @@ pub(super) enum MappingRead<'mapping> {
 impl std::ops::Deref for MappingRead<'_> {
 	type Target = Mapping;
 
+	#[inline]
 	fn deref(&self) -> &Mapping {
 		match self {
 			Self::Local(mapping) => mapping,
@@ -317,6 +364,7 @@ pub(super) enum MappingWrite<'mapping> {
 impl std::ops::Deref for MappingWrite<'_> {
 	type Target = Mapping;
 
+	#[inline]
 	fn deref(&self) -> &Mapping {
 		match self {
 			Self::Local(mapping) => mapping,
@@ -326,6 +374,7 @@ impl std::ops::Deref for MappingWrite<'_> {
 }
 
 impl std::ops::DerefMut for MappingWrite<'_> {
+	#[inline]
 	fn deref_mut(&mut self) -> &mut Mapping {
 		match self {
 			Self::Local(mapping) => mapping,
@@ -459,6 +508,7 @@ pub(super) struct Block<'callbacks> {
 	pub export_types: vk::ExternalMemoryHandleTypeFlags,
 	pub priority: super::MemoryPriority,
 	pub pool: Option<u64>,
+	pub min_block_count: usize,
 	pub handle: vk::DeviceMemory,
 	pub size: u64,
 	pub memory_type_index: u32,
@@ -478,6 +528,7 @@ pub(super) struct BlockDomain {
 }
 
 impl BlockDomain {
+	#[inline]
 	pub fn new_from_block(block: &Block) -> Self {
 		Self {
 			memory_type_index: block.memory_type_index,
@@ -488,6 +539,7 @@ impl BlockDomain {
 		}
 	}
 
+	#[inline]
 	pub fn contains(self, block: &Block) -> bool {
 		block.memory_type_index == self.memory_type_index
 			&& block.pool == self.pool
@@ -499,10 +551,16 @@ impl BlockDomain {
 	// Donor: VmaBlockVector::IncrementallySortBlocks. Swap only the first
 	// inverted adjacent pair in this vector, leaving other domains in place.
 	// Linear vectors retain creation order; Extensive retains its own ordering.
+	#[inline]
 	pub fn incrementally_sort(self, blocks: &mut [Block]) {
 		if blocks.len() < 2 {
 			return;
 		}
+		self.incrementally_sort_many(blocks);
+	}
+
+	#[inline(never)]
+	fn incrementally_sort_many(self, blocks: &mut [Block]) {
 		if blocks.iter().any(|block| {
 			self.contains(block)
 				&& (block.defragmentation_hold || matches!(block.metadata, Metadata::Linear(_)))

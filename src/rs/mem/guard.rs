@@ -8,6 +8,11 @@ use crate::mem::DebugMemorySettings;
 
 const MAGIC: u32 = 0x7F84_E666;
 
+#[inline]
+pub(super) fn active(settings: DebugMemorySettings) -> bool {
+	settings.margin != 0 || settings.initialize_allocations || settings.poison_frees
+}
+
 pub(super) fn eligible(flags: vk::MemoryPropertyFlags) -> bool {
 	let required =
 		vk::MemoryPropertyFlagBits::HOST_VISIBLE_BIT | vk::MemoryPropertyFlagBits::HOST_COHERENT_BIT;
@@ -72,8 +77,7 @@ pub(super) unsafe fn initialize(
 	allocator: &mut Allocator<'_>,
 	allocation: &Allocation,
 ) -> Result<(), AllocError> {
-	let settings = allocator.debug_settings;
-	if settings.margin == 0 && !settings.initialize_allocations && !settings.poison_frees {
+	if !active(allocator.debug_settings) {
 		return Ok(());
 	}
 	let live = allocator.validate(allocation)?;
@@ -192,7 +196,7 @@ unsafe fn check(
 			&& live.guard_size != 0
 			&& (pool.is_none() || live.pool == pool)
 		{
-			selected.push_reserved(serial);
+			selected.push_reserved(serial.get());
 		}
 	}
 	selected.sort_unstable();
@@ -249,9 +253,9 @@ impl Allocator<'_> {
 
 	/// Inspect one custom pool's enabled coherent debug guards.
 	/// # Safety
-	/// Same pool completion/access contract as `mem::check_pool_corruption`.
+	/// Same pool-region completion/visibility contract as `mem::check_pool_corruption`.
 	pub unsafe fn check_pool_corruption(&mut self, pool: &Pool) -> Result<(), AllocError> {
-		// SAFETY: caller supplies the canonical completion/visibility contract.
+		// SAFETY: caller supplies the canonical pool completion/visibility contract.
 		unsafe { check_pool_corruption(self, pool) }
 	}
 }
