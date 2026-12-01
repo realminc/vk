@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://dev.realm.software/vk">
+  <a href="https://realminc.github.io/developer/vk">
     <img src="docs/external/asset/image/oaVulkan3.webp" width="100%" alt="VK — native Rust Vulkan bindings, cached dispatch and allocator">
   </a>
 </p>
@@ -17,7 +17,7 @@ package is **`vkrust`**; the Rust library and import namespace are **`vk`**.
 [![CI](https://github.com/realminc/vk/actions/workflows/ci.yml/badge.svg)](https://github.com/realminc/vk/actions/workflows/ci.yml)
 [![MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/realminc/vk/blob/main/LICENSE)
 
-[Realm](https://realm.software/) · [Developer guide](https://dev.realm.software/vk) · [Rust API reference](https://docs.rs/vkrust/latest/vk/)
+[Realm](https://realminc.github.io/landing/) · [Developer guide](https://realminc.github.io/developer/vk) · [Rust API reference](https://docs.rs/vkrust/latest/vk/)
 
 Registry coverage, enabled device capabilities and runtime qualification are
 separate; see the
@@ -516,7 +516,7 @@ Khronos registry and AMD allocator provenance. Realm animation shared with
 [OA](https://github.com/realminc/oa).
 
 <p align="center">
-  <a href="https://realm.software/">
+  <a href="https://realminc.github.io/landing/">
     <img src="docs/external/asset/image/realmIdentityAscii.gif" width="100%" alt="Realm animated ASCII identity">
   </a>
 </p>
