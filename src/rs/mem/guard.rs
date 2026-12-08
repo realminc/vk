@@ -1,4 +1,4 @@
-//! Opt-in VMA 3.4.0 debug fill and corruption guards (license/vma/MIT.txt).
+//! Opt-in VMA 3.4.0 debug fill and corruption guards (licenses/vma/MIT.txt).
 //! Donor: `IsCorruptionDetectionEnabled`, `WriteMagicValueAfterAllocation`,
 //! `ValidateMagicValueAfterAllocation`, `CheckCorruption` and `FillAllocation`.
 //! Adaptation: explicit settings/errors, balanced map holds, no assertion abort

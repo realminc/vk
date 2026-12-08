@@ -1,6 +1,6 @@
 <p align="center">
-  <a href="https://realminc.github.io/developer/vk">
-    <img src="docs/external/asset/image/oaVulkan3.webp" width="100%" alt="VK — native Rust Vulkan bindings, cached dispatch and allocator">
+  <a href="https://dev.realm.ws/vk/">
+    <img src="https://raw.githubusercontent.com/realminc/vk/main/docs/external/asset/image/oaVulkan3.webp" width="100%" alt="VK — native Rust Vulkan bindings, cached dispatch and allocator">
   </a>
 </p>
 
@@ -17,7 +17,7 @@ package is **`vkrust`**; the Rust library and import namespace are **`vk`**.
 [![CI](https://github.com/realminc/vk/actions/workflows/ci.yml/badge.svg)](https://github.com/realminc/vk/actions/workflows/ci.yml)
 [![MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/realminc/vk/blob/main/LICENSE)
 
-[Realm](https://realminc.github.io/landing/) · [Developer guide](https://realminc.github.io/developer/vk) · [Rust API reference](https://docs.rs/vkrust/latest/vk/)
+[Realm](https://realm.ws/) · [Developer guide](https://dev.realm.ws/vk/) · [Rust API reference](https://docs.rs/vkrust/latest/vk/)
 
 Registry coverage, enabled device capabilities and runtime qualification are
 separate; see the
@@ -35,11 +35,11 @@ The default `loader` feature loads the system Vulkan library at runtime.
 
 ## Library and Vulkan versions
 
-The package version is **`0.13.6+1.4.365`**:
+The package version is **`0.13.7+1.4.365`**:
 
 | Version | Meaning |
 | --- | --- |
-| `0.13.6` | This Rust library's API release; Git tag `v0.13.6` |
+| `0.13.7` | This Rust library's API release; Git tag `v0.13.7` |
 | `+1.4.365` | Generated from Vulkan 1.4 headers, revision 365 |
 | `ApplicationInfo::api_version` | The Vulkan API version your application requests at runtime |
 
@@ -510,13 +510,13 @@ host-latency ratios on Intel Iris Xe. Broader qualification remains open.
 ## License
 
 [MIT](https://github.com/realminc/vk/blob/main/LICENSE). See
-[license texts](https://github.com/realminc/vk/tree/main/license) and
+[license texts](https://github.com/realminc/vk/tree/main/licenses) and
 [third-party notices](https://github.com/realminc/vk/blob/main/NOTICE.md) for
 Khronos registry and AMD allocator provenance. Realm animation shared with
 [OA](https://github.com/realminc/oa).
 
 <p align="center">
-  <a href="https://realminc.github.io/landing/">
-    <img src="docs/external/asset/image/realmIdentityAscii.gif" width="100%" alt="Realm animated ASCII identity">
+  <a href="https://realm.ws/">
+    <img src="https://raw.githubusercontent.com/realminc/vk/main/docs/external/asset/image/realmIdentityAscii.gif" width="100%" alt="Realm animated ASCII identity">
   </a>
 </p>

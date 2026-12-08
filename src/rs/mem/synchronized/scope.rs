@@ -1,7 +1,7 @@
 //! Scoped vector and native-block concurrency over the canonical allocation implementation.
 //!
 //! Donor: VMA 3.4.0 VmaBlockVector's mutex and allocator-wide allocation-count /
-//! heap accounting (license/vma/MIT.txt). Rust adaptation: borrowed worker scope,
+//! heap accounting (licenses/vma/MIT.txt). Rust adaptation: borrowed worker scope,
 //! one pool mutex, short shared reservation lock and allocation-free restoration.
 #[path = "resource.rs"]
 pub(in crate::mem::allocator) mod resource;

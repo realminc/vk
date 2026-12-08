@@ -1,7 +1,7 @@
 //! Separate and pooled ordinary buffers with explicit native lifetime management.
 //!
 //! Donor: VMA 3.4.0, commit 3aa921224c154a0d2c43912bc88e1c42ce1f7607,
-//! `GetBufferMemoryRequirements` and `AllocateDedicatedMemory`. See license/vma/MIT.txt.
+//! `GetBufferMemoryRequirements` and `AllocateDedicatedMemory`. See licenses/vma/MIT.txt.
 //! Adaptation: owned capability admission, checked tokens, fallible host reservation,
 //! cached PFNs and explicit Rust error-bearing cleanup; no implicit native Drop.
 

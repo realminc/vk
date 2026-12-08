@@ -13,8 +13,8 @@ def audit(path, version, repository=None):
     root = f"vkrust-{version}"
     allowed = {
         "Cargo.toml", "Cargo.toml.orig", "Cargo.lock", ".cargo_vcs_info.json",
-        "README.md", "CHANGELOG.md", "NOTICE.md", "LICENSE", "license/khronos/Apache-2.0.txt",
-        "license/vma/MIT.txt", "license/khronos/MIT.txt", "license/README.md", "rustfmt.toml",
+        "README.md", "CHANGELOG.md", "NOTICE.md", "LICENSE", "licenses/khronos/Apache-2.0.txt",
+        "licenses/vma/MIT.txt", "licenses/khronos/MIT.txt", "licenses/README.md", "rustfmt.toml",
         "docs/external/qualification.md", "docs/external/platforms.md", "registry/SOURCES.md",
     }
     prefixes = ("src/rs/", "test/rs/construction/", "test/rs/load/", "test/rs/mem/")
@@ -22,6 +22,7 @@ def audit(path, version, repository=None):
     if path.stat().st_size > 10 * 1024 * 1024:
         raise ValueError("crate archive exceeds 10 MiB")
     files = {}
+    seen_casefolded = {}
     total = 0
     with tarfile.open(path, "r:gz") as archive:
         for member in archive:
@@ -35,6 +36,22 @@ def audit(path, version, repository=None):
             name = "/".join(parts[1:])
             if name in files or not (name in allowed or re.fullmatch(r"test/rs/test_[a-z_]+(?:\.gen)?\.rs", name) or name.startswith(prefixes)):
                 raise ValueError(f"unexpected archive path: {name}")
+            # Reject paths that collide on case-insensitive filesystems (macOS APFS, Windows NTFS),
+            # including a regular file sharing a case-folded name with a directory prefix.
+            rel_parts = parts[1:]
+            for idx in range(1, len(rel_parts) + 1):
+                prefix_path = "/".join(rel_parts[:idx])
+                is_dir_prefix = idx < len(rel_parts)
+                folded = prefix_path.lower()
+                existing = seen_casefolded.get(folded)
+                if existing is not None:
+                    existing_path, existing_is_dir = existing
+                    if existing_path != prefix_path or existing_is_dir != is_dir_prefix:
+                        raise ValueError(
+                            f"case-insensitive path collision: {prefix_path} vs {existing_path}"
+                        )
+                else:
+                    seen_casefolded[folded] = (prefix_path, is_dir_prefix)
             total += member.size
             if total > 100 * 1024 * 1024:
                 raise ValueError("uncompressed archive exceeds 100 MiB")

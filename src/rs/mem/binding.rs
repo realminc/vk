@@ -1,6 +1,6 @@
 //! Existing-resource allocation and checked binding, following pinned VMA 3.4.0
 //! `vmaAllocateMemoryForBuffer`, `vmaAllocateMemoryForImage`, and ordinary binds.
-//! See license/vma/MIT.txt. Raw handles reveal no creation usage/tiling; automatic
+//! See licenses/vma/MIT.txt. Raw handles reveal no creation usage/tiling; automatic
 //! usage policies are rejected and unknown image placement is conservative.
 use super::*;
 

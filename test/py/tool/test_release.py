@@ -23,7 +23,7 @@ def make_archive(directory, mutation=None, version="0.3.0"):
         "Cargo.toml": b'''[package]\nname="vkrust"\nversion="0.3.0"\nlicense="MIT"\nrepository="https://github.com/realminc/vk"\n[lib]\nname="vk"\npath="src/rs/lib.rs"\n''',
         "Cargo.toml.orig": b"", "Cargo.lock": b"", "rustfmt.toml": b"",
         "README.md": b"", "CHANGELOG.md": b"", "NOTICE.md": b"",
-        "LICENSE": b"", "license/khronos/Apache-2.0.txt": b"", "license/vma/MIT.txt": b"", "license/khronos/MIT.txt": b"", "license/README.md": b"",
+        "LICENSE": b"", "licenses/khronos/Apache-2.0.txt": b"", "licenses/vma/MIT.txt": b"", "licenses/khronos/MIT.txt": b"", "licenses/README.md": b"",
         "docs/external/qualification.md": b"", "docs/external/platforms.md": b"", "registry/SOURCES.md": b"",
         "src/rs/lib.rs": b'#[cfg(test)]\n#[path="../../test/rs/load/test_entry.rs"]\nmod tests;\n',
         "test/rs/load/test_entry.rs": b"", "test/rs/test_lib.rs": b"",
@@ -73,6 +73,8 @@ class ArchiveTest(unittest.TestCase):
             lambda files: files.update({".cursor/rules/private.mdc": b""}),
             lambda files: files.update({"tool/gen/main.rs": b""}),
             lambda files: files.update({"test/rs/tool/gen/test_generation.rs": b""}),
+            lambda files: files.update({"src/rs/Lib.rs": b""}),
+            lambda files: files.update({"src/rs/lib.rs/extra.rs": b""}),
             lambda files: files.update({"Cargo.toml": files["Cargo.toml"].replace(b'license="MIT"', b'license="Apache-2.0"')}),
             lambda files: files.update({"Cargo.toml": files["Cargo.toml"] + b'[dependencies]\nlocal={path="../private"}\n'}),
         ):

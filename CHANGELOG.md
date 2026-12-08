@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.13.7+1.4.365 — 2026-12-08
+
+- Rename the third-party license directory from `license/` to `licenses/` so
+  `vkrust` unpacks cleanly on case-insensitive filesystems (macOS APFS and
+  Windows NTFS) without colliding with the root `LICENSE` file.
+- Add a case-insensitive path collision gate to `tool/audit_crate.py` and
+  regression tests in `test/py/tool/test_release.py`.
+- Update Realm homepage, developer guide, and README links to `https://realm.ws/`
+  and `https://dev.realm.ws/vk/`, and use absolute raw GitHub URLs for clickable
+  README banners so they render cleanly on crates.io and docs.rs.
+- See the [release notes](https://github.com/realminc/vk/blob/main/docs/external/release/v0.13.7.md).
+
 ## 0.13.6+1.4.365 — 2026-11-30
 
 - Optimize TLSF placement, host registries, association tracking and hot

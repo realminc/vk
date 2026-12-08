@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 readme = "README.md"
-homepage = "https://realminc.github.io/developer/vk"
+homepage = "https://dev.realm.ws/vk/"
 documentation = "https://docs.rs/vkrust"
 keywords = ["vulkan", "gpu", "compute", "gamedev", "machine-learning"]
 categories = ["api-bindings", "graphics", "rendering::graphics-api", "game-development", "artificial-intelligence"]
@@ -17,7 +17,7 @@ include = [
   "/Cargo.toml", "/Cargo.lock", "/src/rs/**", "/test/rs/test_*.rs",
   "/test/rs/construction/**", "/test/rs/load/**", "/test/rs/mem/**",
   "/README.md", "/CHANGELOG.md", "/NOTICE.md", "/rustfmt.toml",
-  "/LICENSE", "/license/khronos/Apache-2.0.txt", "/license/khronos/MIT.txt", "/license/README.md", "/license/vma/MIT.txt",
+  "/LICENSE", "/licenses/khronos/Apache-2.0.txt", "/licenses/khronos/MIT.txt", "/licenses/README.md", "/licenses/vma/MIT.txt",
   "/docs/external/qualification.md", "/docs/external/platforms.md", "/registry/SOURCES.md",
 ]
 
@@ -36,7 +36,7 @@ exclude = ["sdk"]
 default-members = [".", "tool/gen"]
 
 [workspace.package]
-version = "0.13.6+1.4.365"
+version = "0.13.7+1.4.365"
 edition = "2024"
 rust-version = "1.98.1"
 license = "MIT"
